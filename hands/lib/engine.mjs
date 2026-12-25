@@ -36,6 +36,7 @@ import { erpOrigin } from './connectors/odoo-page.mjs';
 import { sensitiveFields } from './connectors/odoo-policy.mjs';
 // wave 1 (design/WAVE1-FULL-PRODUCT.md)
 import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { ACCESS_MODES } from './protocol.mjs';
 import { wideSettings, snapshotBudget } from './settings.mjs';
 import { profileOf, listTargets, isDemoClient } from './access/modes.mjs';
@@ -138,6 +139,12 @@ export function loadApps({ fs = { readFileSync } } = {}) {
   if (!apps || typeof apps !== 'object' || Array.isArray(apps)) throw new Error('apps.json: not an object');
   return apps;
 }
+
+/**
+ * The execFile the desktop route hands to grim (perceive/capture.mjs runGrim awaits it for
+ * `{stdout}`), so it must be the promise form. Desktop input (ydotool) takes the callback form.
+ */
+export const desktopExecFile = promisify(nodeExecFile);
 
 /** How long a run waits for the window of a Hands browser it just launched (2026-12-25 first-run race). */
 export const FRESH_WINDOW_WAIT_MS = 10_000;
@@ -940,7 +947,8 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     } catch { /* none */ }
     return erpOriginsFrom({ loadOdooConfig: () => odooConfig(), apps }).hosts;
   });
-  const openDesktop = deps.openDesktop ?? createDesktopOpener({
+  // deps.createDesktopOpener: tests check the opener's wiring (desktop-execfile.test.mjs)
+  const openDesktop = deps.openDesktop ?? (deps.createDesktopOpener ?? createDesktopOpener)({
     env, loadSettings,
     deps: {
       hypr: hyprRead,
@@ -951,7 +959,7 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       }),
       // AT-SPI is started lazily, on desktops only (Lane C), and kept for the engine's life.
       atspi: () => (atspi = atspi ?? createAtspi({ env })),
-      execFile: nodeExecFile,
+      execFile: desktopExecFile,
       hints,
       clock,
       demoPids: demoPidsOf,
@@ -1034,6 +1042,9 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
         return false;
       }
     };
+    // review of 3dbddb7 #2: a desktop Open run whose goal names a site (runs.mjs webStart) starts in
+    // the Hands browser even over a focused native app; the desktop route has no open_site.
+    if (o.webGoal === true && profile === 'desktop' && open && presetTakesBrowser()) return openBrowser(o);
     if (!pick && profile === 'desktop' && presetTakesBrowser()) return openBrowser(o);
     if (!pick) throw new HandsError('NO_TARGET', 'no window this mode allows');
     if (pick.route === 'cdp') return openBrowser(o);

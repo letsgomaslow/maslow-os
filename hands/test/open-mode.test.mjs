@@ -663,3 +663,21 @@ test('kiosk Guide run (Open or not) and desktop Guide outside Open: still no way
     assert.ok(!h.rec.opened[0].guideNav, JSON.stringify(o));
   }
 });
+
+test('review of 3dbddb7 #2: a desktop Open run naming a site tells the opener webGoal; kiosk, other presets and plain goals do not', async () => {
+  const site = "Go to en.wikipedia.org and tell me the title of today's featured article";
+  const cases = [
+    [{ profile: 'desktop' }, 'do', site, true],
+    [{ profile: 'desktop' }, 'guide', site, true],
+    [{ profile: 'desktop' }, 'do', 'summarise this page', false],
+    [{ profile: 'desktop', presetId: 'browser' }, 'do', site, false],
+    [{ profile: 'kiosk' }, 'do', site, false],
+    [{ profile: 'kiosk' }, 'guide', site, false],
+  ];
+  for (const [o, mode, goal, want] of cases) {
+    const h = shopHarness({ ...o, mode, calls: [callOf('fail', { say: 'stop here' })] });
+    h.m.start(null, { goal, mode, origin: { by: 'typed', surface: 'hub' } });
+    await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+    assert.equal(h.rec.opened[0]?.webGoal === true, want, JSON.stringify([o, mode, goal]));
+  }
+});

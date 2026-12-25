@@ -572,6 +572,8 @@ export async function runLoop({ goal, mode, deps }) {
         if (e instanceof End) throw e;
         const code = codeOf(e);
         if (code) return finish({ ok: false, code, say: "I had to stop: that wasn't allowed." });
+        // an uncoded throw becomes a soft failure for the brain; the journal gets where (log.mjs errorInfo)
+        d.log?.info?.('act failed', { kind: String(action.kind ?? ''), error: e });
         checkStop();
         result = { ok: false, error: 'the action did not work' };
       }
@@ -588,6 +590,8 @@ export async function runLoop({ goal, mode, deps }) {
     if (e instanceof End) return finish(e.result);
     const code = codeOf(e);
     if (code) return finish({ ok: false, code, say: "I had to stop." });
+    // name, code and in-package file:line only (log.mjs errorInfo): never the message
+    d.log?.info?.('loop failed', { error: e });
     return finish({ ok: false, code: 'INTERNAL', say: 'Something went wrong.' });
   }
 }

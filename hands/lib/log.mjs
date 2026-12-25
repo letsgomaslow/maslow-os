@@ -7,6 +7,7 @@
 
 import { mkdirSync, appendFileSync, statSync, readFileSync, renameSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { activityPath, auditPath, stepsPath } from './paths.mjs';
 import { RUN_ID_RE, SOURCES, MODES, CATEGORIES, OUTCOMES, ERROR_CODES } from './protocol.mjs';
 
@@ -226,10 +227,67 @@ export function setLogSink(fn) {
   return prev;
 }
 
+// The package root (lib/..): /usr/lib/maslow-hands when installed, kiosk/hands in the repo.
+const PKG_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const FRAME_RE = /(?:file:\/\/)?(\/[^\s()]+):(\d+):\d+\)?\s*$/;
+const CODE_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+export const ERROR_FRAMES = 4;
+
+/**
+ * Where an Error was thrown, safe for the journal: the top `max` stack frames inside this
+ * package as "lib/perceive/capture.mjs:220" (package-relative file:line). The stack's first
+ * line (the message) and frames outside the package (node internals, node_modules paths) are
+ * never read into the result.
+ * @param {unknown} e
+ * @param {number} [max]
+ * @returns {string[]}
+ */
+export function errorFrames(e, max = ERROR_FRAMES) {
+  let stack = '';
+  try {
+    stack = typeof e?.stack === 'string' ? e.stack : '';
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of stack.split('\n')) {
+    if (!/^\s+at /.test(line)) continue;
+    const m = line.match(FRAME_RE);
+    if (!m) continue;
+    let file = m[1];
+    try {
+      file = decodeURIComponent(file);
+    } catch { /* keep as is */ }
+    if (!file.startsWith(PKG_ROOT) || file.includes('/node_modules/')) continue;
+    const rel = file.slice(PKG_ROOT.length);
+    if (!/^[A-Za-z0-9_./-]{1,120}$/.test(rel)) continue;
+    out.push(`${rel}:${m[2]}`);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/**
+ * An Error for the journal: name, code and in-package frames (errorFrames). Never the
+ * message, cause or any own property, which can carry goals, URLs, page text or keys.
+ * @param {unknown} e
+ * @returns {{name:string, code?:string, at:string[]}}
+ */
+export function errorInfo(e) {
+  let name = 'Error';
+  let code;
+  try {
+    name = typeof e?.name === 'string' && CODE_RE.test(e.name) ? e.name : 'Error';
+    const c = e?.code;
+    code = typeof c === 'string' && CODE_RE.test(c) ? c : typeof c === 'number' && Number.isFinite(c) ? String(c) : undefined;
+  } catch { /* hostile getter */ }
+  return { name, ...(code ? { code } : {}), at: errorFrames(e) };
+}
+
 function scrubValue(v, depth = 0) {
   if (v === null || typeof v === 'number' || typeof v === 'boolean') return v;
   if (typeof v === 'string') return safeText(v, 200);
-  if (v instanceof Error) return { name: v.name, code: v.code ?? undefined };
+  if (v instanceof Error) return errorInfo(v);
   if (depth > 3) return '[…]';
   if (Array.isArray(v)) return v.slice(0, 20).map((x) => scrubValue(x, depth + 1));
   if (typeof v === 'object') {
@@ -251,7 +309,8 @@ function emit(level, args) {
  * Journal line on stderr, only when `HANDS_DEBUG=1`. Strings are safeText'd
  * (URLs become hosts); objects are scrubbed: keys like key/token/value/text/goal/say
  * are replaced with "[redacted]", url/href/origin values reduced to hosts, Errors
- * reduced to name and code (never message or cause, which can carry request data).
+ * reduced to name, code and in-package file:line frames (errorInfo; never message or cause,
+ * which can carry request data).
  * @param {...unknown} args
  */
 export function debug(...args) {

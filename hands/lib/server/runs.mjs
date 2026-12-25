@@ -179,6 +179,24 @@ export const openNoAsk = (run, settings) => presetOpen(run?.preset)
 
 /** A Guide run that may open a site: the desktop profile under an Open preset (2026-12-25). */
 export const guideNav = (run) => run?.mode === 'guide' && run?.profile === 'desktop' && presetOpen(run?.preset);
+// Hosts a goal names without a scheme: a dotted name ending in a common web top-level domain, so
+// "en.wikipedia.org" counts and "notes.txt" or "report.pdf" do not.
+const SCHEME_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/i;
+const BARE_HOST_RE = /(?:^|[\s("'<])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|edu|gov|mil|int|io|ai|co|uk|us|ca|de|fr|es|it|nl|eu|au|in|jp|info|biz|app|dev|me|tv|news|wiki|online|site|xyz|ly|gg)(?=$|[\s/:)"'.,;!?>])/i;
+
+/** Does a goal name a web address (a scheme URL or a bare host such as en.wikipedia.org)? */
+export function goalNamesSite(goal) {
+  const g = typeof goal === 'string' ? goal : '';
+  return SCHEME_URL_RE.test(g) || BARE_HOST_RE.test(g);
+}
+
+/**
+ * 2026-12-25 (owner: desktop is full control; review of 3dbddb7 #2): a desktop run under an Open
+ * preset whose goal names a site starts in the Hands browser (engine openTarget `webGoal`), since
+ * the desktop route has no open_site. The kiosk never takes this path.
+ */
+export const webStart = (run, goal) => (run?.mode === 'do' || run?.mode === 'guide') && run?.profile === 'desktop'
+  && presetOpen(run?.preset) && goalNamesSite(goal);
 const words = (s) => String(s ?? '').trim().split(/\s+/).filter(Boolean).length;
 
 /**
@@ -723,6 +741,8 @@ export class RunManager {
         anySite: presetOpen(run.preset),
         // 2026-12-25 (owner: desktop is full control): a desktop Open Guide run may open a site
         ...(guideNav(run) ? { guideNav: true } : {}),
+        // review of 3dbddb7 #2: a desktop Open run naming a site starts in the Hands browser
+        ...(webStart(run, goal) ? { webGoal: true } : {}),
         // wave 1: the access mode decides which window (WAVE1 §1); the desktop route reports the person's mouse
         // O2 review #2: `open` keeps an Open run off the kiosk app (modes.mjs outsideReason)
         access: { mode: run.accessMode, profile: run.profile, open: presetOpen(run.preset) },
@@ -762,7 +782,8 @@ export class RunManager {
     } catch (e) {
       const code = codeOf(e) ?? 'INTERNAL';
       result = { ok: false, code, reason: typeof e?.reason === 'string' ? e.reason : typeof e?.error === 'string' || typeof e?.error === 'number' ? String(e.error) : undefined, say: sayFor(code) };
-      if (code === 'INTERNAL' && !run.end) this.d.log?.info?.('run failed', { error: e });
+      // the abort sentinel (HandsError INTERNAL 'ended') is not a failure: run.end says why it ended
+      if (code === 'INTERNAL' && !run.end) this.d.log?.info?.('run failed', { run: run.id, error: e });
     } finally {
       for (const t of run.timers.splice(0)) this.t.clearTimeout(t);
       this.#clearPrompts(run);
@@ -1318,6 +1339,8 @@ export class RunManager {
       observe,
       assess,
       act,
+      // the loop's INTERNAL / soft-failure catch-alls write one safe journal line through it
+      log: this.d.log,
       // wave 1
       budgets: run.budgets ?? undefined,
       toolScope: () => {
@@ -1527,7 +1550,9 @@ export class RunManager {
   /** End the run as failed with `code` (NET_BLOCKED, CDP_GATE, WINDOW_CLOSED …). */
   #force(run, code, reason) {
     if (run.finished) return;
-    if (!run.end) run.end = { kind: 'forced', code: ERROR_CODES.includes(code) ? code : 'INTERNAL', reason };
+    const known = ERROR_CODES.includes(code);
+    if (!known && !run.end) this.d.log?.info?.('forced end: unknown code', { run: run.id, code: typeof code === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : typeof code });
+    if (!run.end) run.end = { kind: 'forced', code: known ? code : 'INTERNAL', reason };
     this.#clearPrompts(run);
     run.ac.abort();
   }
