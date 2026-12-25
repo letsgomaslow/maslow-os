@@ -21,6 +21,7 @@ import { toolsFor, toAction, TOOL_DECLS, WIDE_DECLS } from '../lib/agent/tools.m
 import { systemPrompt, observation } from '../lib/agent/prompt.mjs';
 import { assess } from '../lib/risk/policy.mjs';
 import { RunManager } from '../lib/server/runs.mjs';
+import { presetById } from '../lib/access/presets.mjs';
 import { createAccessState } from '../lib/access/runtime.mjs';
 import { createGrants } from '../lib/access/grants.mjs';
 import { createScriptedProvider } from '../lib/providers/scripted.mjs';
@@ -262,7 +263,7 @@ function deskSnap(label = 'Save') {
   return s;
 }
 
-function harness({ calls = [], s = baseSettings({ profile: 'desktop', access: { maxMode: 'full_desktop' } }), mode = 'full_desktop', deskOver = {} } = {}) {
+function harness({ calls = [], s = baseSettings({ profile: 'desktop', access: { maxMode: 'full_desktop' } }), mode = 'full_desktop', deskOver = {}, presetId = null } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hands-w1-'));
   const env = { MASLOW_HANDS_RUNTIME_DIR: join(root, 'run'), MASLOW_HANDS_STATE_DIR: join(root, 'state'), HOME: root };
   const st = { settings: s };
@@ -297,6 +298,7 @@ function harness({ calls = [], s = baseSettings({ profile: 'desktop', access: { 
     appendActivity: (e) => rec.activity.push(e),
     appendAudit: (e) => rec.audit.push(e),
     access, grants,
+    ...(presetId ? { presets: { current: () => presetById(presetId, 'desktop', st.settings) } } : {}),
   });
   const events = fakeConn();
   m.allSubs.add(events);
@@ -337,6 +339,26 @@ test('e2e: a drag on a desktop target asks for the app first; a tap grants it an
   assert.ok(!JSON.stringify(h.rec.audit).includes(PNG));
   assert.ok(ui.sent.some((x) => x.type === 'press' && x.monitor === 'eDP-1'), 'the Drop lands on the window\'s monitor');
   assert.equal(h.rec.observeOpts[0].imagesOk.ok, true);
+});
+
+test('e2e: on a desktop in Open (its default since 2026-12-25) the app is used without "Let Hands use …?"', async (t) => {
+  const h = harness({ presetId: 'open', calls: [call('drag', { from: [1, 1], to: [50, 40], target: 'canvas', effect: 'edit', say: 'Drawing' }), call('done', { say: 'Drawn' })] });
+  t.after(h.done);
+  const ui = fakeConn(QS);
+  await h.m.subscribe(ui, { run: '*', ui: true });
+  start(h.m);
+  await ended(h);
+  assert.ok(!h.events.sent.some((e) => e.type === 'confirm' && e.category === 'appAccess'), 'no first-use app card');
+  assert.equal(h.last('done')?.say, 'Drawn');
+  assert.deepEqual(h.rec.acts.map((a) => a.kind), ['drag']);
+  // Whole desktop (the old desktop default) still asks first
+  const d = harness({ presetId: 'desktop', calls: [call('drag', { from: [1, 1], to: [50, 40], target: 'canvas', effect: 'edit', say: 'Drawing' }), call('done', { say: 'x' })] });
+  t.after(d.done);
+  await d.m.subscribe(fakeConn(QS), { run: '*', ui: true });
+  start(d.m);
+  await until(() => d.types().includes('confirm'));
+  assert.equal(d.last('confirm').category, 'appAccess');
+  assert.equal(d.rec.acts.length, 0);
 });
 
 test('e2e: the crop check reading "Publish" raises a click_at to a touch-only card', async (t) => {
@@ -507,7 +529,8 @@ test('engine: access and grants ops are Hub only; status carries access', async 
   const root = mkdtempSync(join(tmpdir(), 'hands-w1e-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const env = { MASLOW_HANDS_RUNTIME_DIR: join(root, 'run'), MASLOW_HANDS_STATE_DIR: join(root, 'state'), HOME: root };
-  const s = baseSettings({ profile: 'desktop', access: { maxMode: 'full_desktop', bootMode: 'browser' } });
+  // a desktop that starts in Browser only names it (2026-12-25: bootMode alone boots Open there)
+  const s = baseSettings({ profile: 'desktop', access: { maxMode: 'full_desktop', bootMode: 'browser' }, presets: { boot: 'browser' } });
   const peer = { value: null };
   const e = createEngine({
     env,

@@ -463,6 +463,56 @@ test('browser link: the run opens through the launcher (HUB-PLAN Phase 2 item 7)
   assert.equal(seen.length, 0);
 });
 
+test('browser link: a Hands browser just launched is waited for until its window maps (first-run race)', async () => {
+  // 2026-12-25 laptop: the launch returned with the port, but Hyprland had no window yet
+  const win = { workspace: 4, targetId: 'T1', class: 'chrome-x', url: `${MOCK}/odoo`, at: [0, 30], size: [540, 930], address: '0xa' };
+  const fresh = { ok: true, port: 9333, wsUrl: 'ws://127.0.0.1:9333/devtools/browser/x', pid: 77, fresh: true };
+  let maps = 0;
+  const slept = [];
+  let clock = 0;
+  const rec = [];
+  const f = cdpFakes(rec, {
+    ensureBrowser: async () => fresh,
+    mapWindows: async () => {
+      maps++;
+      if (maps === 1) return { demoPid: 77, windows: [] }; // not in hyprctl clients yet
+      if (maps === 2) return { demoPid: 77, windows: [{ ...win, targetId: null }] }; // mapped, title not settled
+      return { demoPid: 77, windows: [win] };
+    },
+    sleep: async (ms) => { slept.push(ms); clock += ms; },
+    now: () => clock,
+  });
+  const open = createBrowserOpener({ loadSettings: loadSettings(), deps: f.deps });
+  const b = await open({ mode: 'guide', ...hooks });
+  assert.equal(maps, 3);
+  assert.equal(slept.length, 2);
+  assert.equal(b.windowAddress, '0xa');
+  await b.close();
+
+  // bounded: a window that never comes still fails, after about 10 s, with the same code
+  maps = 0;
+  clock = 0;
+  const never = cdpFakes([], {
+    ensureBrowser: async () => fresh,
+    mapWindows: async () => { maps++; return { demoPid: 77, windows: [] }; },
+    sleep: async (ms) => { clock += ms; }, now: () => clock,
+  });
+  await assert.rejects(createBrowserOpener({ loadSettings: loadSettings(), deps: never.deps })({ mode: 'guide', ...hooks }), { code: 'NOT_A_DEMO_WINDOW', reason: 'no_demo_window' });
+  assert.ok(clock >= 10_000 && clock <= 11_000, `waited ${clock} ms`);
+  assert.ok(maps > 2);
+
+  // a browser that was already up (every kiosk: ensure never launches there) is not waited for
+  maps = 0;
+  let waited = false;
+  const up = cdpFakes([], {
+    mapWindows: async () => { maps++; return { demoPid: 77, windows: [] }; },
+    sleep: async () => { waited = true; },
+  });
+  await assert.rejects(createBrowserOpener({ loadSettings: loadSettings(), deps: up.deps })({ mode: 'guide', ...hooks }), { code: 'NOT_A_DEMO_WINDOW', reason: 'no_demo_window' });
+  assert.equal(maps, 1);
+  assert.equal(waited, false);
+});
+
 test('cli: parseArgs', () => {
   assert.deepEqual(parseArgs(['start', 'open quotes', '--mode', 'do', '--watch']), { cmd: 'start', goal: 'open quotes', mode: 'do', watch: true, typed: false });
   assert.deepEqual(parseArgs(['start', 'x']), { cmd: 'start', goal: 'x', mode: 'guide', watch: false, typed: false });

@@ -8,6 +8,9 @@
 #   - the tree under /usr/lib/maslow-hands; bin/hands.mjs is started the way the
 #     bin/hands wrapper does it (V8 heap capped at 128 MB);
 #   - no environment that loads code into node or switches dev hooks on.
+# A package upgrade (pacman, as root) cannot restart this user service, so the engine does it:
+# between runs it exits 75 when /usr/lib/maslow-hands changed (lib/server/install-watch.mjs), and
+# Restart=on-failure starts it again on the new code. Keep Restart= acting on a non-zero exit.
 # Not enabled by default: the package ships no .wants link and no preset. The
 # [Install] line is there so `systemctl --user enable maslow-hands` (Hub's switch)
 # starts it with the graphical session, like the kiosk unit; until Hub switches

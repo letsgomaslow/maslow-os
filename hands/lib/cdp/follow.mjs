@@ -16,6 +16,22 @@ import { hostOf } from '../log.mjs';
 const BLANK = new Set(['', 'about:blank', 'chrome://newtab/', 'chrome://new-tab-page/']);
 const isBlank = (url) => BLANK.has(String(url ?? ''));
 
+/**
+ * The page the engine's own Hands browser opens on in the maslow-hands package (cdp/launch.mjs
+ * PACKAGED_DEFAULT_URL). Chrome refuses `--app=about:blank` (not a web-safe scheme) and opens a
+ * normal window on its New Tab page instead (checked 2026-12-25), so the blank page is this
+ * data: page, which Chrome does open as an app window titled "Maslow Hands".
+ */
+export const HANDS_START_PAGE = 'data:text/html,<title>Maslow Hands</title>';
+/** Pages with no site in them, exactly (no fragment, no query): Chrome's blank tabs and ours. */
+export const START_PAGES = Object.freeze(['about:blank', 'chrome://newtab/', 'chrome://new-tab-page/', HANDS_START_PAGE]);
+/**
+ * True for a blank page (START_PAGES). runs.mjs lets it pass the observe site check on the
+ * desktop profile (2026-12-25), so the first task in a fresh Hands browser can navigate away.
+ * @param {unknown} url
+ */
+export const isStartPage = (url) => typeof url === 'string' && START_PAGES.includes(url);
+
 function originOf(url) {
   try {
     const u = new URL(url);
@@ -90,7 +106,8 @@ export function createTabFollower({
         const session = await attach(info.targetId);
         await rebind(session);
         await client.send('Target.activateTarget', { targetId: info.targetId }).catch(() => {});
-        if (old?.targetId && old.targetId !== info.targetId && isBlank(old.url)) {
+        // a blank tab, or the Hands browser's own start page (HANDS_START_PAGE), is not left behind
+        if (old?.targetId && old.targetId !== info.targetId && (isBlank(old.url) || isStartPage(old.url))) {
           await client.send('Target.closeTarget', { targetId: old.targetId }).catch(() => {});
         }
         pending.push(`A new tab opened: ${origin}. You are now on it.`);

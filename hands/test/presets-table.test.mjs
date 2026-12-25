@@ -58,7 +58,8 @@ test('the built-in table, per profile', () => {
 
 test('defaults, presetById, builtinForAccess, presetVoice and presetUi', () => {
   assert.deepEqual(defaultsPresets('kiosk'), { boot: 'browser', custom: [] });
-  assert.deepEqual(defaultsPresets('desktop'), { boot: 'desktop', custom: [] });
+  // 2026-12-25 (owner): desktop is full control, so a desktop boots Open; a kiosk is unchanged
+  assert.deepEqual(defaultsPresets('desktop'), { boot: 'open', custom: [] });
   assert.equal(presetById('presenter', 'desktop'), null);
   assert.equal(presetById('desktop', 'kiosk'), null);
   assert.equal(presetById(undefined, 'kiosk'), null);

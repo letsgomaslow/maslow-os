@@ -62,7 +62,7 @@ import { stateDir } from './paths.mjs';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { presenterFlag } from './paths.mjs';
-import { presetById, builtinForAccess, defaultsPresets, presetsFor, presetUi } from './access/presets.mjs';
+import { presetById, builtinForAccess, defaultsPresets, presetsFor, presetUi, OPEN_PRESET } from './access/presets.mjs';
 import { createPresetState } from './access/preset-state.mjs';
 import { effectiveAccess } from './access/modes.mjs';
 import { loadPolicies, policyDirs, needsReload } from './policy/load.mjs';
@@ -139,6 +139,12 @@ export function loadApps({ fs = { readFileSync } } = {}) {
   return apps;
 }
 
+/** How long a run waits for the window of a Hands browser it just launched (2026-12-25 first-run race). */
+export const FRESH_WINDOW_WAIT_MS = 10_000;
+const FRESH_WINDOW_STEP_MS = 250;
+// pickTarget reasons a window that is still appearing gives: none on the workspace yet, or not matched to its tab yet
+const FRESH_WAIT_REASONS = new Set(['no_demo_window', 'unmapped']);
+
 /**
  * The per-run Chrome link used by RunManager (`openBrowser`). Every CDP piece
  * is a dependency so tests can check, without Chrome, that Guide and dry_run
@@ -175,6 +181,8 @@ export function createBrowserOpener({ env = process.env, loadSettings, launcher 
     appendAudit: (e) => logAppendAudit(e, { env }),
     captureChrome,
     cropCheck,
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    now: () => Date.now(),
     ...deps,
   };
   x.ensureBrowser = deps.ensureBrowser ?? (deps.gateCheck ? x.gateCheck : () => launcher.ensure({ gate: x.gateCheck, profile: profileNow() }));
@@ -196,9 +204,18 @@ export function createBrowserOpener({ env = process.env, loadSettings, launcher 
     const client = await x.connect(g.wsUrl);
     undo.push(() => client.close());
     try {
-      const active = await x.hypr('activeworkspace');
-      const map = await x.mapWindows(client, { demoPid: g.pid, hypr: x.hypr });
-      const pick = x.pickTarget(map, { activeWorkspace: active?.id });
+      // A Hands browser the launcher has just started (`fresh`, desktop profile only) answers on
+      // its DevTools port before Hyprland lists its window or its title settles: wait for it
+      // (bounded). A browser that was already up, and every kiosk, is picked once, as before.
+      const until = g.fresh === true ? x.now() + FRESH_WINDOW_WAIT_MS : -Infinity;
+      let pick;
+      for (;;) {
+        const active = await x.hypr('activeworkspace');
+        const map = await x.mapWindows(client, { demoPid: g.pid, hypr: x.hypr });
+        pick = x.pickTarget(map, { activeWorkspace: active?.id });
+        if (pick.ok || !FRESH_WAIT_REASONS.has(pick.reason) || x.now() >= until) break;
+        await x.sleep(FRESH_WINDOW_STEP_MS);
+      }
       if (!pick.ok) throw new HandsError(pick.code, pick.reason, { reason: pick.reason });
       const win = pick.window;
       // wave 3 §1.3: `session` and what is bound to it (actor, netgate, network tracker, pointer
@@ -745,7 +762,14 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     const s = loadSettings().settings ?? {};
     if (s.presets?.boot) return s;
     const profile = profileOf(s, env);
-    const boot = builtinForAccess(effectiveAccess(s.access, profile).bootMode, profile)?.id ?? defaultsPresets(profile).boot;
+    const eff = effectiveAccess(s.access, profile);
+    // 2026-12-25 (owner: desktop is full control): a desktop with no start preset boots Open, not
+    // Whole desktop, whatever access.bootMode says (the old Hub desktop_defaults wrote "browser"
+    // there on its own, so it is no owner choice); only a maxMode capped at the browser keeps
+    // Browser only. A desktop that wants another start preset names it in presets.boot. A kiosk is
+    // as before.
+    const boot = profile === 'desktop' && eff.maxMode === 'full_desktop' ? OPEN_PRESET
+      : builtinForAccess(eff.bootMode, profile)?.id ?? defaultsPresets(profile).boot;
     return { ...s, presets: { ...(s.presets ?? {}), boot } };
   };
   const presetState = deps.presets !== undefined ? deps.presets : deps.access ? null : createPresetState({
@@ -1333,6 +1357,18 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     status,
     handle,
     refreshBrowser,
+    /** The profile now (settings and the kiosk flag): install-watch restarts desktops only. */
+    profile: () => profileOf(loadSettings().settings, env),
+    /** True while a run is active or Voice is listening, transcribing or speaking (no restart then). */
+    busy() {
+      const r = runs.run;
+      if (r && !r.finished) return true;
+      try {
+        return ['listening', 'transcribing', 'speaking'].includes(speech.view().state);
+      } catch {
+        return true;
+      }
+    },
     async start() {
       await devScriptLoad;
       await router.start();

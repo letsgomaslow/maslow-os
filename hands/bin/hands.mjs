@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // hands: the Maslow Hands engine and its command line (DESIGN.md §2 Lane 6).
 //
-//   hands serve                         run the engine (maslow-hands.service)
+//   hands serve                         run the engine (maslow-hands.service); a packaged desktop
+//                                       engine exits 75 to be restarted after a package upgrade
 //   hands status                        engine status as JSON
 //   hands start "<goal>" [--mode guide|do|dry_run] [--watch] [--typed]
 //                                       --typed: a goal typed at this screen (wave 3 §6), never a voice start
@@ -95,13 +96,22 @@ export async function run(args, { env = process.env } = {}) {
   };
   switch (args.cmd) {
     case 'serve': {
+      // 2026-12-25: a packaged desktop engine restarts itself on a package upgrade (between runs).
+      // The install's stamp is taken first, before the engine code is imported, so an upgrade
+      // that lands while the engine is starting still counts as one.
+      const { startInstallWatch, installStamp } = await import('../lib/server/install-watch.mjs');
+      const { handsRoot } = await import('../lib/paths.mjs');
+      const started = installStamp(handsRoot());
       const { createEngine } = await import('../lib/engine.mjs');
       const engine = createEngine({ env });
       await engine.start();
-      const quit = () => engine.stop().finally(() => process.exit(0));
-      process.once('SIGTERM', quit);
-      process.once('SIGINT', quit);
-      return new Promise(() => {}); // runs until a signal
+      let quitting = null;
+      const quit = (code = 0) => (quitting ??= engine.stop().finally(() => process.exit(code)));
+      process.once('SIGTERM', () => quit(0));
+      process.once('SIGINT', () => quit(0));
+      const { info } = await import('../lib/log.mjs');
+      startInstallWatch({ engine, exit: (code) => quit(code), started, log: { info } });
+      return new Promise(() => {}); // runs until a signal (or an upgrade)
     }
     case 'status':
       return (await call({ op: 'status' })).ok ? 0 : 1;

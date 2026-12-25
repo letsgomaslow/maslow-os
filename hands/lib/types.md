@@ -272,12 +272,14 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
  *             builtin:boolean}} Preset */
 
 /** $XDG_RUNTIME_DIR/maslow-hands/preset.json and voice.json (0600, tmpfs; preset-state.mjs). */
-/** @typedef {{id:string, setBy:'hub'|'boot'|'staff_end'|'expiry', at:string|null, staff:boolean}} PresetState */
+/** @typedef {{id:string, setBy:'hub'|'boot'|'staff_end'|'expiry'|'migrate', at:string|null, staff:boolean}} PresetState */
+/** <stateDir>/preset-open-migrated {at, from}: the one-time Whole desktop -> Open move was looked at
+ *  (desktop profile only; decisions.md 2026-12-25). */
 /** @typedef {{voice:'full'|'narrow'|'off', preset:string, at:string}} VoiceFile */
 
 /** activity.jsonl also holds one line per preset switch; run-end lines gain `preset` and, after a
  *  replay, `memory:{replayed, healed}`. */
-/** @typedef {{kind:'preset', from:string|null, to:string, by:'hub'|'boot'|'staff_end'|'expiry',
+/** @typedef {{kind:'preset', from:string|null, to:string, by:'hub'|'boot'|'staff_end'|'expiry'|'migrate',
  *             staff:boolean, at:string}} PresetLine */
 
 /** Status additions: `access.preset` {id, label}; `run.preset`; `run.memory` {replayed, healed}. */
@@ -304,6 +306,8 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
 /** A business rule (policy/rules.mjs), from a ```hands-rule fence in a policy Markdown file. */
 /** @typedef {{id:string, then:'confirm'|'block', when?:object, any?:object[], note?:string}} Rule */
 
+/** presets.boot default: `browser` on a kiosk, `open` on a desktop (2026-12-25; it was `desktop`). With
+ *  no presets.boot, the engine derives it from access.bootMode: on a desktop full_desktop -> `open`. */
 /** settings.json additions (settings.mjs): presets {boot, custom[]}, memory {enabled, review:'hub'|'self'},
  *  policies {enabled}; mcpServers entries may carry catalog ('canva'|'miro'), authScope, pendingTools. */
 ```

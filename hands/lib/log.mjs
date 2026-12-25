@@ -142,7 +142,7 @@ export function appendActivity(entry, opts = {}) {
 }
 
 const PRESET_ID_RE = /^(lockdown|browser|presenter|staff_desktop|desktop|open|c-[a-z0-9][a-z0-9-]{0,29})$/;
-const PRESET_LINE_BY = ['hub', 'boot', 'staff_end', 'expiry'];
+const PRESET_LINE_BY = ['hub', 'boot', 'staff_end', 'expiry', 'migrate'];
 const presetId = (v) => (typeof v === 'string' && PRESET_ID_RE.test(v) ? v : null);
 
 const STEP_TEXT = { route: 10, app: 80, title: 40, kind: 20, combo: 40, dir: 10, effect: 20, labelSource: 10, labelCategory: 40, level: 10, category: 40, by: 10 };

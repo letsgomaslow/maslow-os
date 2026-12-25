@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, writeFileSync, statSync, rmSync, mkdirSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createPresetState, presetLine, PRESET_FILE, VOICE_FILE } from '../lib/access/preset-state.mjs';
+import { createPresetState, presetLine, PRESET_FILE, VOICE_FILE, OPEN_MIGRATION_MARK } from '../lib/access/preset-state.mjs';
 import { createAccessState } from '../lib/access/runtime.mjs';
 import { STAFF_MAX_S } from '../lib/protocol.mjs';
 
@@ -51,7 +51,11 @@ test('tmpfs reset: a missing or bad preset.json means the boot preset', (t) => {
   assert.equal(ps.get().id, 'browser');
 
   const env2 = tmpEnv(t);
-  assert.equal(both(env2, { profile: 'desktop' }).ps.get().id, 'desktop', 'desktop boot is desktop');
+  // 2026-12-25 (owner): desktop is full control; the Open preset holds the whole desktop
+  const fresh = both(env2, { profile: 'desktop' });
+  assert.equal(fresh.ps.get().id, 'open', 'desktop boot is open');
+  assert.equal(fresh.accessState.get().mode, 'full_desktop');
+  assert.equal(fresh.accessState.get().open, true);
   const env3 = tmpEnv(t);
   assert.equal(both(env3, { profile: 'kiosk', presets: { boot: 'lockdown' } }).ps.get().id, 'lockdown');
   const env4 = tmpEnv(t);
@@ -185,8 +189,8 @@ test('the access state narrowing under the preset is followed; a wider one is na
 test('without an access state the preset still works (tests, tools)', (t) => {
   const env = tmpEnv(t);
   const ps = createPresetState({ env, clock: clockAt(), settings: () => ({ profile: 'desktop' }) });
-  assert.equal(ps.get().id, 'desktop');
-  assert.deepEqual(ps.set('lockdown', hub()), { ok: true, prev: 'desktop', narrowed: true });
+  assert.equal(ps.get().id, 'open');
+  assert.deepEqual(ps.set('lockdown', hub()), { ok: true, prev: 'open', narrowed: true });
   assert.deepEqual(readJson(ps.voicePath).voice, 'narrow');
   assert.deepEqual(ps.set('browser', hub({ unlocked: true })), { ok: true, prev: 'lockdown', narrowed: false });
   assert.deepEqual(readJson(ps.voicePath).voice, 'full', 'desktop browser voice is full');
@@ -205,6 +209,7 @@ test('presetLine', () => {
   assert.deepEqual(presetLine({ from: 'browser', to: 'lockdown', by: 'hub', staff: false, at: 'T' }),
     { kind: 'preset', from: 'browser', to: 'lockdown', by: 'hub', staff: false, at: 'T' });
   assert.equal(presetLine({ to: 'browser', by: 'voice', at: 'T' }).by, 'boot', 'unknown by is boot');
+  assert.equal(presetLine({ from: 'desktop', to: 'open', by: 'migrate', at: 'T' }).by, 'migrate');
   assert.equal(presetLine({ to: 'browser', by: 'expiry', staff: 'yes', at: 'T' }).staff, false);
   assert.equal(presetLine({ to: 'browser', by: 'hub', at: 'T' }).from, null);
   assert.equal(typeof presetLine({ to: 'browser', by: 'hub' }).at, 'string');
@@ -215,7 +220,8 @@ test('presetLine', () => {
 test('wave 3: voice.json carries profile and orbFullscreen; refreshVoice follows settings', (t) => {
   const env = tmpEnv(t);
   const d = both(env, { profile: 'desktop' });
-  assert.deepEqual(readJson(d.ps.voicePath), { voice: 'full', preset: 'desktop', profile: 'desktop', orbFullscreen: true, at: '2026-12-21T12:00:00.000Z' });
+  // a desktop boots Open (2026-12-25), whose Voice default is Do
+  assert.deepEqual(readJson(d.ps.voicePath), { voice: 'full', preset: 'open', profile: 'desktop', orbFullscreen: true, defaultMode: 'do', at: '2026-12-21T12:00:00.000Z' });
   const env2 = tmpEnv(t);
   let settings = { profile: 'kiosk' };
   const k = both(env2, () => settings);
@@ -226,4 +232,69 @@ test('wave 3: voice.json carries profile and orbFullscreen; refreshVoice follows
   assert.equal(readJson(k.ps.voicePath).orbFullscreen, true, 'the owner turned it on for the kiosk');
   assert.equal(k.ps.set('lockdown', hub()).ok, true);
   assert.equal(readJson(k.ps.voicePath).orbFullscreen, false, 'never under lockdown');
+});
+
+// ---- 2026-12-25 (owner: desktop is full control): the one-time move from Whole desktop to Open
+
+const MARK = (env) => join(env.XDG_STATE_HOME, 'maslow-hands', OPEN_MIGRATION_MARK);
+const left = (env, o) => {
+  mkdirSync(env.MASLOW_HANDS_RUNTIME_DIR, { recursive: true });
+  writeFileSync(join(env.MASLOW_HANDS_RUNTIME_DIR, PRESET_FILE), JSON.stringify({ id: 'desktop', setBy: 'hub', at: '2026-12-25T06:56:45.352Z', staff: false, ...o }));
+};
+
+test('migration: a desktop left on Whole desktop moves to Open once, with an activity line', (t) => {
+  const env = tmpEnv(t);
+  left(env);
+  const lines = [];
+  const { ps, accessState } = both(env, { profile: 'desktop' }, clockAt(), lines);
+  assert.equal(ps.get().id, 'open');
+  assert.equal(ps.get().setBy, 'migrate');
+  assert.equal(accessState.get().open, true, 'Open holds the whole desktop');
+  assert.equal(readJson(ps.voicePath).preset, 'open');
+  assert.deepEqual(lines.map((l) => [l.from, l.to, l.by]), [['desktop', 'open', 'migrate']]);
+  assert.ok(existsSync(MARK(env)), 'marked done');
+  // once: the person picks Whole desktop again in Hub, and an engine restart keeps it
+  assert.equal(ps.set('desktop', hub()).ok, true);
+  const again = [];
+  const next = both(env, { profile: 'desktop' }, clockAt(), again);
+  assert.equal(next.ps.get().id, 'desktop');
+  assert.deepEqual(again, []);
+});
+
+test('migration: a chosen boot preset other than Open, or a preset other than Whole desktop, is left alone', (t) => {
+  const env = tmpEnv(t);
+  left(env);
+  const lines = [];
+  // Hub set the boot preset to Whole desktop on purpose: nothing moves, nothing is marked
+  assert.equal(both(env, { profile: 'desktop', presets: { boot: 'desktop' } }, clockAt(), lines).ps.get().id, 'desktop');
+  assert.equal(existsSync(MARK(env)), false);
+  const env2 = tmpEnv(t);
+  left(env2, { id: 'browser' });
+  const b = both(env2, { profile: 'desktop' }, clockAt(), lines);
+  assert.equal(b.ps.get().id, 'browser', 'Browser only stays');
+  assert.ok(existsSync(MARK(env2)), 'the first start marks it, so a later Whole desktop is never moved');
+  assert.equal(b.ps.set('desktop', hub({ unlocked: true })).ok, true);
+  assert.equal(both(env2, { profile: 'desktop' }, clockAt(), lines).ps.get().id, 'desktop');
+  // maxMode below the whole desktop: the boot preset is not Open, nothing moves
+  const env3 = tmpEnv(t);
+  left(env3, { id: 'browser' });
+  assert.equal(both(env3, { profile: 'desktop', access: { maxMode: 'browser' } }, clockAt(), lines).ps.get().id, 'browser');
+  assert.deepEqual(lines, []);
+});
+
+test('migration: never on a kiosk (profile kiosk, or the Omarchy kiosk toggle flag)', (t) => {
+  const env = tmpEnv(t);
+  left(env, { id: 'browser' });
+  const lines = [];
+  assert.equal(both(env, { profile: 'kiosk' }, clockAt(), lines).ps.get().id, 'browser');
+  assert.equal(existsSync(MARK(env)), false);
+  // a desktop settings file on a machine with the kiosk flag is a kiosk
+  const env2 = tmpEnv(t);
+  mkdirSync(join(env2.XDG_STATE_HOME, 'omarchy', 'toggles'), { recursive: true });
+  writeFileSync(join(env2.XDG_STATE_HOME, 'omarchy', 'toggles', 'kiosk'), '');
+  left(env2);
+  const k = both(env2, { profile: 'desktop' }, clockAt(), lines);
+  assert.equal(k.ps.get().id, 'browser', 'the kiosk boot preset, as before');
+  assert.equal(existsSync(MARK(env2)), false);
+  assert.ok(!lines.some((l) => l.by === 'migrate'));
 });

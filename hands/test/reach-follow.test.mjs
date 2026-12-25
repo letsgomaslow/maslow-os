@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createTabFollower } from '../lib/cdp/follow.mjs';
+import { createTabFollower, HANDS_START_PAGE } from '../lib/cdp/follow.mjs';
 
 function rig({ allowList = ['https://www.canva.com'], tainted = false, previous = null, attachFails = false } = {}) {
   const listeners = new Map();
@@ -99,6 +99,12 @@ test('follower: the old tab is closed only when it was blank', async () => {
   const busy = rig({ previous: () => ({ targetId: 'T1', url: 'https://www.canva.com/home' }) });
   await busy.follower.onNewTarget({ targetId: 'T2', url: 'https://www.canva.com/' });
   assert.equal(busy.sent.filter((c) => c.method === 'Target.closeTarget').length, 0);
+  // the packaged Hands browser's own start page (cdp/launch.mjs) is blank too: it is not left behind
+  for (const url of ['chrome://newtab/', 'chrome://new-tab-page/', HANDS_START_PAGE]) {
+    const start = rig({ previous: () => ({ targetId: 'T1', url }) });
+    await start.follower.onNewTarget({ targetId: 'T2', url: 'https://www.canva.com/' });
+    assert.deepEqual(start.sent.filter((c) => c.method === 'Target.closeTarget').map((c) => c.params.targetId), ['T1'], url);
+  }
 });
 
 test('follower: a failed attach rejects (act then ends the run with NEW_TARGET); one follow at a time', async () => {

@@ -24,6 +24,7 @@ import { parseOpenSite, OPEN_SEARCH_URL, siteNamesLine } from '../lib/agent/reac
 import { toolsFor, toAction } from '../lib/agent/tools.mjs';
 import { systemPrompt } from '../lib/agent/prompt.mjs';
 import { PRESET_ID_RE } from '../lib/protocol.mjs';
+import { HANDS_START_PAGE } from '../lib/cdp/follow.mjs';
 import { STAFF_MAX_S } from '../lib/protocol.mjs';
 
 const MOCK = 'http://127.0.0.1:8765';
@@ -407,14 +408,20 @@ function fakeConn(peer = null) {
 }
 
 /** A run on a public shop page in the Hands browser, under `presetId`. */
-function shopHarness({ presetId = 'open', calls, openAsk }) {
+function shopHarness({ presetId = 'open', calls, openAsk, profile, pages = null }) {
   const s = settingsFor({ provider: { name: 'scripted', model: 'scripted', dataTier: 'paid' }, presets: { boot: 'open' },
-    ...(openAsk === undefined ? {} : { openAsk }) });
-  const rec = { acts: [], opened: [] };
+    ...(openAsk === undefined ? {} : { openAsk }), ...(profile ? { profile } : {}) });
+  const rec = { acts: [], opened: [], observed: 0 };
+  // `pages`: the URLs observe() shows in turn (the last one repeats); default the shop checkout
+  const next = () => {
+    const url = pages ? pages[Math.min(rec.observed, pages.length - 1)] : undefined;
+    rec.observed++;
+    return snap({ ...(url ? { url } : {}), els: [button('Buy now')] });
+  };
   const browser = {
     route: 'cdp',
     get target() { return { w: 1, address: '0xabc', cls: 'kiosk-demo', workspace: 4, route: 'cdp', appId: `web:${SHOP}`, label: 'www.ticketmaster.com' }; },
-    observe: async () => snap({ els: [button('Buy now')] }),
+    observe: async () => next(),
     riskInfo: () => ({ appRules: null, cdpPort: 9333, backUrl: null }),
     targetRect: () => ({ x: 10, y: 20, w: 96, h: 40 }),
     async act(action, o) { rec.acts.push({ action, permit: o.permit ?? o.assessment?.permit, assessment: o.assessment }); return { ok: true }; },
@@ -431,7 +438,7 @@ function shopHarness({ presetId = 'open', calls, openAsk }) {
     peerIs: (p, role) => p?.role === role,
     appendActivity() {}, appendAudit() {},
     status: { update() {}, runActive() {} },
-    presets: { current: () => presetById(presetId, 'kiosk', s) },
+    presets: { current: () => presetById(presetId, profile === 'desktop' ? 'desktop' : 'kiosk', s) },
   };
   const m = new RunManager(deps);
   const events = fakeConn();
@@ -472,6 +479,88 @@ test('an Open run, default (decisions.md 2026-12-23 12:45): no Allow card, the b
   assert.ok(h.types().includes('done'));
 });
 
+// 2026-12-25 laptop: the Hands browser the engine launched opens on a blank page, and every first
+// task failed SITE_NOT_ALLOWED there (example.com on the list or not). On the desktop profile a
+// blank page passes the observe site check in every preset; navigating off it stays checked.
+const BLANK_PAGES = ['about:blank', 'chrome://newtab/', 'chrome://new-tab-page/', HANDS_START_PAGE];
+
+test('desktop: a blank start page passes the observe site check in every preset, and pins no origin', async () => {
+  for (const presetId of ['browser', 'desktop', 'open']) {
+    for (const blank of BLANK_PAGES) {
+      const h = shopHarness({ profile: 'desktop', presetId, pages: [blank], calls: [callOf('done', { say: 'Ready' })] });
+      h.m.start(null, { goal: 'open the shop', mode: 'do', origin: { by: 'typed', surface: 'cli' } });
+      await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+      const failed = [...h.events.sent].reverse().find((e) => e.type === 'failed');
+      assert.equal(failed, undefined, `${presetId} ${blank}: ${failed?.code}`);
+      assert.ok(h.types().includes('done'), `${presetId} ${blank}`);
+    }
+  }
+  // the blank page pins nothing: the model opens the shop from it, and the shop is the run's site
+  // (Open's same-site permit is the shop's, not the blank page's opaque origin)
+  // (openAsk false: no buy card, so the click itself shows the permit)
+  const h = shopHarness({ profile: 'desktop', openAsk: false, pages: ['chrome://newtab/', `${SHOP}/checkout`],
+    calls: [callOf('open_site', { site: 'www.ticketmaster.com', say: 'Opening' }), callOf('click', { i: 1, say: 'Buying' }), callOf('done', { say: 'Bought' })] });
+  h.m.start(null, { goal: 'buy the tickets', mode: 'do', origin: { by: 'typed', surface: 'cli' } });
+  await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+  assert.ok(h.types().includes('done'), String([...h.events.sent].reverse().find((e) => e.type === 'failed')?.code));
+  assert.deepEqual(h.rec.acts.map((a) => a.action.kind), ['open_site', 'click']);
+  assert.equal(h.rec.acts[1].permit.sameSite, SHOP);
+});
+
+test('desktop: a page that is not blank is still checked (Browser only, off the list)', async () => {
+  for (const url of [`${SHOP}/checkout`, 'chrome://settings/', 'data:text/html,x', 'about:blank#x']) {
+    const h = shopHarness({ profile: 'desktop', presetId: 'browser', pages: [url], calls: [callOf('done', { say: 'x' })] });
+    h.m.start(null, { goal: 'x', mode: 'do', origin: { by: 'typed', surface: 'cli' } });
+    await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+    assert.equal([...h.events.sent].reverse().find((e) => e.type === 'failed')?.code, 'SITE_NOT_ALLOWED', url);
+  }
+});
+
+test('desktop Browser only: from a blank start, open_site to an off-list site is refused and nothing is acted on', async () => {
+  const h = shopHarness({ profile: 'desktop', presetId: 'browser', pages: ['chrome://newtab/', 'https://off-list.example/'],
+    calls: [callOf('open_site', { site: 'off-list.example', say: 'Opening' }), callOf('click', { i: 1, say: 'x' }), callOf('done', { say: 'x' })] });
+  h.m.start(null, { goal: 'open off-list.example', mode: 'do', origin: { by: 'typed', surface: 'cli' } });
+  await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+  assert.deepEqual(h.rec.acts.map((a) => a.action.kind), [], 'open_site off the list is refused before it acts');
+  // landing on the off-list page anyway (the next observe shows it) fails the site check
+  assert.equal([...h.events.sent].reverse().find((e) => e.type === 'failed')?.code, 'SITE_NOT_ALLOWED');
+});
+
+test('desktop Open keeps the confirmation floor unless the owner turned it off (openAsk false)', async () => {
+  // owner floor 2026-12-25: a desktop moved to Open (migration, derived boot) has no openAsk in
+  // its settings, and still asks before it buys, pays, sends, deletes or publishes
+  for (const openAsk of [undefined, true]) {
+    const h = shopHarness({ profile: 'desktop', openAsk, calls: [callOf('click', { i: 1, say: 'Buying' }), callOf('done', { say: 'Bought' })] });
+    const ui = fakeConn(QS);
+    await h.m.subscribe(ui, { run: '*', ui: true });
+    const { run } = h.m.start(null, { goal: 'buy the tickets', mode: 'do', origin: { by: 'typed', surface: 'cli' } });
+    await until(() => h.types().includes('confirm'));
+    assert.equal(h.rec.acts.length, 0, `openAsk ${openAsk}: nothing acted before the card`);
+    const ev = [...h.events.sent].reverse().find((e) => e.type === 'confirm');
+    assert.equal(ev.category, 'financialTransaction');
+    const nonce = JSON.stringify(ui.sent).match(/"nonce":"([^"]+)"/)?.[1];
+    await h.m.answer(ui, { run, confirm: ev.id, allow: false, nonce });
+    await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+    assert.equal(h.rec.acts.length, 0, 'a declined card acts on nothing');
+  }
+  const h = shopHarness({ profile: 'desktop', openAsk: false, calls: [callOf('click', { i: 1, say: 'Buying' }), callOf('done', { say: 'Bought' })] });
+  h.m.start(null, { goal: 'buy the tickets', mode: 'do', origin: { by: 'typed', surface: 'cli' } });
+  await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+  assert.ok(!h.types().includes('confirm'), 'openAsk false: the owner chose no cards');
+  assert.equal(h.rec.acts.length, 1);
+});
+
+test('kiosk unchanged: a blank page still fails the observe site check in every kiosk preset', async () => {
+  for (const presetId of ['browser', 'open']) {
+    for (const blank of BLANK_PAGES) {
+      const h = shopHarness({ profile: 'kiosk', presetId, pages: [blank], calls: [callOf('done', { say: 'x' })] });
+      h.m.start(null, { goal: 'x', mode: 'do', origin: { by: 'touch' } });
+      await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+      assert.equal([...h.events.sent].reverse().find((e) => e.type === 'failed')?.code, 'SITE_NOT_ALLOWED', `${presetId} ${blank}`);
+    }
+  }
+});
+
 test('openAsk: a boolean or absent; validate refuses anything else', () => {
   assert.equal(validate(settingsFor({ openAsk: true })).ok, true);
   assert.equal(validate(settingsFor({ openAsk: false })).ok, true);
@@ -480,6 +569,14 @@ test('openAsk: a boolean or absent; validate refuses anything else', () => {
   assert.equal(openNoAsk({ preset: { open: true } }, { openAsk: true }), false);
   assert.equal(openNoAsk({ preset: { open: false } }, {}), false, 'strict presets keep their cards');
   assert.equal(openNoAsk({ preset: null }, {}), false);
+  // the desktop profile (owner floor 2026-12-25): no openAsk means ask; only false turns cards off
+  assert.equal(openNoAsk({ profile: 'desktop', preset: { open: true } }, {}), false);
+  assert.equal(openNoAsk({ profile: 'desktop', preset: { open: true } }, { openAsk: true }), false);
+  assert.equal(openNoAsk({ profile: 'desktop', preset: { open: true } }, { openAsk: false }), true);
+  assert.equal(openNoAsk({ profile: 'desktop', preset: { open: false } }, { openAsk: false }), false);
+  // a kiosk Open run is unchanged: no cards unless openAsk is true
+  assert.equal(openNoAsk({ profile: 'kiosk', preset: { open: true } }, {}), true);
+  assert.equal(openNoAsk({ profile: 'kiosk', preset: { open: true } }, { openAsk: false }), true);
 });
 
 test('the same run under Browser only is refused at the site gate (nothing acted)', async () => {

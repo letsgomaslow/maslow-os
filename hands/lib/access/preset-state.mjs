@@ -24,8 +24,14 @@ export const PRESET_FILE = 'preset.json';
 export const VOICE_FILE = 'voice.json';
 /** Who may switch through set(). Boot, staff end and expiry are written by this module only. */
 export const SET_BY = Object.freeze(['hub']);
-/** `by` values of a preset activity line. */
-export const LINE_BY = Object.freeze(['hub', 'boot', 'staff_end', 'expiry']);
+/** `by` values of a preset activity line (`migrate`: the one-time Whole desktop to Open move). */
+export const LINE_BY = Object.freeze(['hub', 'boot', 'staff_end', 'expiry', 'migrate']);
+/**
+ * Marker in the state dir (not tmpfs): the one-time move from Whole desktop to Open has been
+ * looked at on this desktop (2026-12-25, owner: desktop is full control). Written the first time
+ * an engine starts on a desktop whose boot preset is Open, whatever the preset was then.
+ */
+export const OPEN_MIGRATION_MARK = 'preset-open-migrated';
 
 /**
  * One activity line per switch (§1.2).
@@ -53,6 +59,7 @@ export function presetLine({ from = null, to, by, staff = false, at } = {}) {
 export function createPresetState({ env = process.env, fs = nodeFs, clock = Date.now, settings, accessState = null, onChange = null } = {}) {
   const dir = paths.runtimeDir(env);
   const path = join(dir, PRESET_FILE);
+  const markPath = join(paths.stateDir(env), OPEN_MIGRATION_MARK);
   const voicePath = join(dir, VOICE_FILE);
   const now = () => new Date(clock()).toISOString();
 
@@ -268,6 +275,29 @@ export function createPresetState({ env = process.env, fs = nodeFs, clock = Date
     return { changed: false, id: get().id };
   }
 
+  /**
+   * 2026-12-25 (owner: "Desktop mode is full on, full control"): Open became the desktop's boot
+   * preset. A desktop still on Whole desktop (`desktop`, left in preset.json from before) moves to
+   * it once, logged as by "migrate". Only on the desktop profile (the kiosk flag makes profileOf
+   * a kiosk), only when the boot preset now is Open, and only once: the state-dir marker is
+   * written first, so a person who picks Whole desktop again keeps it. True when it moved.
+   */
+  function migrateToOpen(c, st) {
+    if (c.profile !== 'desktop' || bootPreset(c).id !== OPEN_PRESET) return false;
+    try {
+      fs.readFileSync(markPath);
+      return false;
+    } catch { /* not looked at yet */ }
+    try {
+      writeJson(markPath, { at: now(), from: st?.id ?? null });
+    } catch {
+      return false; // without the marker it could happen again: leave the preset alone
+    }
+    if (st?.id !== 'desktop') return false;
+    reset('migrate', st.id, c);
+    return true;
+  }
+
   // Engine start: a staff preset does not survive a restart, and voice.json and the access mode
   // are brought in line with the current preset.
   {
@@ -275,6 +305,7 @@ export function createPresetState({ env = process.env, fs = nodeFs, clock = Date
     const st = read();
     const p = st ? presetById(st.id, c.profile, c.s) : null;
     if (st && p?.staff) reset('staff_end', st.id, c);
+    else if (migrateToOpen(c, st)) { /* reset() wrote preset.json, voice.json and the access mode */ }
     else {
       const cur = presetById(get().id, c.profile, c.s) ?? bootPreset(c);
       try {

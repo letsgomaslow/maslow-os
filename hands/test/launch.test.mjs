@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 
 import { createLauncher, findBrowser, chromeArgs, waylandDisplay, profileInUse, kioskToggleFlag, ownBrowserRecord, DEMO_WS, DEFAULT_URL, PACKAGED_DEFAULT_URL, defaultUrl } from '../lib/cdp/launch.mjs';
+import { HANDS_START_PAGE, isStartPage } from '../lib/cdp/follow.mjs';
 
 const BPATH = '/devtools/browser/8c1e-aa';
 
@@ -157,9 +158,12 @@ test('ensure: desktop profile launches once when no Hands browser is up, then as
   try {
     let calls = 0;
     const gate = async () => (++calls === 1 ? { ok: false, reason: 'presenter_off' } : { ok: true, port: 41567, wsUrl: 'ws://x', pid: 5000 });
-    assert.deepEqual(await w.launcher.ensure({ gate, profile: 'desktop' }), { ok: true, port: 41567, wsUrl: 'ws://x', pid: 5000 });
+    // `fresh`: this ensure() launched it, so the run waits for its window (engine.mjs FRESH_WINDOW_WAIT_MS)
+    assert.deepEqual(await w.launcher.ensure({ gate, profile: 'desktop' }), { ok: true, port: 41567, wsUrl: 'ws://x', pid: 5000, fresh: true });
     assert.equal(w.spawns.length, 1);
     assert.equal(calls, 2);
+    // a browser already up is not fresh
+    assert.deepEqual(await w.launcher.ensure({ gate, profile: 'desktop' }), { ok: true, port: 41567, wsUrl: 'ws://x', pid: 5000 });
     // two runs at once share one launch
     const w2 = world();
     try {
@@ -259,7 +263,12 @@ test('launched: a launch that never answered leaves no record', async () => {
 
 test('launch: the packaged engine opens a blank page, never the laptop mock ERP origin', async () => {
   assert.equal(defaultUrl(false), DEFAULT_URL);
-  assert.equal(defaultUrl(true), 'about:blank');
+  // 2026-12-25: Chrome refuses --app=about:blank and opens a normal window on chrome://newtab/;
+  // a data: page opens as an app window ("Maslow Hands"), which runs.mjs treats as blank on a desktop
+  assert.equal(defaultUrl(true), HANDS_START_PAGE);
+  assert.ok(HANDS_START_PAGE.startsWith('data:text/html,') && isStartPage(PACKAGED_DEFAULT_URL));
+  assert.ok(chromeArgs('/p', PACKAGED_DEFAULT_URL).includes(`--app=${HANDS_START_PAGE}`));
+  assert.ok(!chromeArgs('/p', PACKAGED_DEFAULT_URL).some((a) => a === '--app=about:blank'));
   assert.equal(defaultUrl(), DEFAULT_URL, 'a source checkout keeps the mock ERP default');
   const w = world();
   try {
@@ -268,7 +277,7 @@ test('launch: the packaged engine opens a blank page, never the laptop mock ERP 
       sleep: () => new Promise((r) => setImmediate(r)), now: () => 1234, defaultUrl: PACKAGED_DEFAULT_URL });
     const r = await launcher.launch();
     assert.equal(r.ok, true);
-    assert.deepEqual(w.spawns[0].args.slice(6), chromeArgs(w.profile, 'about:blank'));
+    assert.deepEqual(w.spawns[0].args.slice(6), chromeArgs(w.profile, HANDS_START_PAGE));
     assert.ok(!w.spawns[0].args.some((a) => a.includes('8765')));
   } finally {
     w.cleanup();

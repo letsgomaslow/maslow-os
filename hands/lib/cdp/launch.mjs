@@ -20,6 +20,7 @@ import { accessSync, chmodSync, constants, existsSync, mkdirSync, readdirSync, r
 import { join } from 'node:path';
 import { demoProfile, isPackagedInstall, stateDir, stateHome } from '../paths.mjs';
 import { cmdlineOf, isDemoChromeArgs, readActivePort } from './discover.mjs';
+import { HANDS_START_PAGE } from './follow.mjs';
 
 /** The workspace hands-chrome opens the demo browser on (hands-chrome DEMO_WS). */
 export const DEMO_WS = 4;
@@ -27,9 +28,11 @@ export const DEMO_WS = 4;
 export const DEFAULT_URL = 'http://127.0.0.1:8765/odoo';
 /**
  * The same for the maslow-hands package, which ships no mock ERP: a blank page. Nothing of ours
- * listens on 127.0.0.1:8765 there, and whatever does is not a page the person chose.
+ * listens on 127.0.0.1:8765 there, and whatever does is not a page the person chose. Not
+ * about:blank: Chrome refuses it as an --app URL and opens a normal window on its New Tab page
+ * (checked 2026-12-25), so it is follow.mjs HANDS_START_PAGE, a data: page with only a title.
  */
-export const PACKAGED_DEFAULT_URL = 'about:blank';
+export const PACKAGED_DEFAULT_URL = HANDS_START_PAGE;
 /** @param {boolean} [packaged] */
 export const defaultUrl = (packaged = isPackagedInstall()) => (packaged ? PACKAGED_DEFAULT_URL : DEFAULT_URL);
 /** Browsers in hands-chrome's order (find_browser). */
@@ -243,7 +246,8 @@ export function createLauncher(deps = {}) {
     /**
      * The gate result a run uses. On the desktop profile, with no kiosk toggle flag, a gate that
      * failed only because no Hands browser is up starts one (once at a time) and asks again.
-     * Anything else, and every kiosk, gets the gate's answer unchanged.
+     * Anything else, and every kiosk, gets the gate's answer unchanged. A gate that passes after
+     * a launch here carries `fresh: true`.
      * @param {{gate: () => Promise<object>, profile: string, url?: string}} o
      */
     async ensure({ gate, profile, url }) {
@@ -253,7 +257,9 @@ export function createLauncher(deps = {}) {
       inflight ??= launch({ url }).finally(() => { inflight = null; });
       const r = await inflight;
       if (!r.ok) return { ok: false, reason: r.reason };
-      return gate();
+      // `fresh`: its window may not be in Hyprland yet (engine.mjs waits for it, bounded)
+      const after = await gate();
+      return after?.ok ? { ...after, fresh: true } : after;
     },
   };
 }

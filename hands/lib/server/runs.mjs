@@ -35,6 +35,7 @@ import { runLoop as defaultRunLoop } from '../agent/loop.mjs';
 import { match as defaultInstant } from '../instant/match.mjs';
 import { safeText, appendActivity as defaultAppendActivity } from '../log.mjs';
 import { HandsError } from './socket.mjs';
+import { isStartPage } from '../cdp/follow.mjs';
 // wave 2 (design/WAVE2.md): presets, business rules, saved steps
 import { PRESET_LABEL_MAX, uiResultTail } from '../protocol.mjs';
 import { presetAllowsStart, presetAllowsTarget, presetRaise, presetBrainSlot, presetUi, builtinForAccess, isNarrowerOrEqual, presetOpen } from '../access/presets.mjs';
@@ -169,8 +170,12 @@ const codeOf = (e) => (typeof e?.code === 'string' && ERROR_CODES.includes(e.cod
  * Open mode without restrictions (decisions.md 2026-12-23 12:45): an Open run shows no Allow card
  * unless the owner turned the confirmation floor back on (`settings.openAsk: true`, Hub
  * `kiosk-option open-ask on`). Every other preset keeps its cards.
+ * On the desktop profile (owner floor, 2026-12-25) the floor is on unless the owner turned it off:
+ * Open skips the cards only with `settings.openAsk: false`, so a desktop moved to Open (the
+ * one-time migration, the derived boot) still asks before it sends, deletes, pays or publishes.
  */
-export const openNoAsk = (run, settings) => presetOpen(run?.preset) && settings?.openAsk !== true;
+export const openNoAsk = (run, settings) => presetOpen(run?.preset)
+  && (run?.profile === 'desktop' ? settings?.openAsk === false : settings?.openAsk !== true);
 const words = (s) => String(s ?? '').trim().split(/\s+/).filter(Boolean).length;
 
 /**
@@ -1095,6 +1100,11 @@ export class RunManager {
         return snap;
       }
       lastSnap = snap;
+      // 2026-12-25 (owner: desktop is full control): on the desktop profile a blank page (a fresh
+      // Hands browser's start page, a new tab) holds no site, so it passes in every preset and pins
+      // nothing; where the run goes from it is checked as before (open_site, the netgate). A kiosk
+      // keeps refusing it.
+      if (run.profile === 'desktop' && isStartPage(snap?.url)) return snap;
       const settings = settingsNow();
       if (!originAllowed(snap?.url ?? '', settings, { cdpPort: b.riskInfo(snap).cdpPort ?? null, anySite: presetOpen(run.preset) })) {
         throw new HandsError('SITE_NOT_ALLOWED', 'site not allowed');

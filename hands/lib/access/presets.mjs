@@ -108,11 +108,12 @@ const profileOk = (p) => (PROFILES.includes(p) ? p : 'kiosk');
 
 /**
  * Default `presets` settings: a kiosk boots `browser` (today's behaviour), a desktop boots
- * `desktop` (wave-1 desktops boot into full_desktop).
+ * `open` (owner, 2026-12-25: "Desktop mode is full on, full control"; site and app limits are for
+ * kiosks). It was `desktop` before; preset-state.mjs moves a desktop left on it to Open once.
  * @param {'kiosk'|'desktop'} profile
  */
 export function defaultsPresets(profile) {
-  return { boot: profile === 'desktop' ? 'desktop' : 'browser', custom: [] };
+  return { boot: profile === 'desktop' ? OPEN_PRESET : 'browser', custom: [] };
 }
 
 /**

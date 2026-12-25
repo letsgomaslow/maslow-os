@@ -490,6 +490,32 @@ async function engineWith(t, { s, peerRole = 'hub', audience = 'public', extra =
   return { e, env, activity, peer };
 }
 
+test('engine: a desktop with no boot preset boots Open (2026-12-25); a kiosk and a chosen boot mode are unchanged', async (t) => {
+  const boot = async (s) => (await (await engineWith(t, { s })).e.handle({}, { op: 'status' })).access.preset.id;
+  assert.equal(await boot(settings({ profile: 'desktop' })), 'open');
+  assert.equal(await boot(settings({ profile: 'desktop', access: { bootMode: 'full_desktop' } })), 'open');
+  // the old Hub desktop_defaults wrote access.bootMode browser on its own: no longer a start preset
+  // (review 2026-12-25); a desktop that wants Browser only names it, or caps maxMode at browser
+  assert.equal(await boot(settings({ profile: 'desktop', access: { bootMode: 'browser' } })), 'open', 'the old automatic browser boot mode');
+  assert.equal(await boot(settings({ profile: 'desktop', access: { bootMode: 'browser', maxMode: 'full_desktop' } })), 'open');
+  assert.equal(await boot(settings({ profile: 'desktop', access: { bootMode: 'browser', maxMode: 'browser' } })), 'browser', 'capped at browser');
+  assert.equal(await boot(settings({ profile: 'desktop', access: { bootMode: 'browser' }, presets: { boot: 'browser' } })), 'browser', 'a chosen Browser only');
+  assert.equal(await boot(settings({ profile: 'desktop', presets: { boot: 'desktop' } })), 'desktop', 'a chosen preset');
+  assert.equal(await boot(settings({ profile: 'kiosk' })), 'browser');
+  assert.equal(await boot(settings()), 'browser');
+});
+
+test('engine: busy() and profile() for the install watch (install-watch.mjs)', async (t) => {
+  const { e } = await engineWith(t, { s: settings({ profile: 'desktop' }) });
+  assert.equal(e.profile(), 'desktop');
+  assert.equal(e.busy(), false, 'no run, Voice idle');
+  e.runs.run = { finished: false };
+  assert.equal(e.busy(), true, 'a run is active');
+  e.runs.run = { finished: true };
+  assert.equal(e.busy(), false);
+  assert.equal((await engineWith(t, { s: settings() })).e.profile(), 'kiosk');
+});
+
 test('engine: preset, memory and policies ops are Hub only; the access op is the preset alias', async (t) => {
   const s = settings();
   const { e, env, activity, peer } = await engineWith(t, { s });
