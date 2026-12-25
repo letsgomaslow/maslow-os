@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 
-import { createLauncher, findBrowser, chromeArgs, waylandDisplay, profileInUse, kioskToggleFlag, ownBrowserRecord, DEMO_WS, DEFAULT_URL } from '../lib/cdp/launch.mjs';
+import { createLauncher, findBrowser, chromeArgs, waylandDisplay, profileInUse, kioskToggleFlag, ownBrowserRecord, DEMO_WS, DEFAULT_URL, PACKAGED_DEFAULT_URL, defaultUrl } from '../lib/cdp/launch.mjs';
 
 const BPATH = '/devtools/browser/8c1e-aa';
 
@@ -252,6 +252,24 @@ test('launched: a launch that never answered leaves no record', async () => {
   try {
     assert.equal((await w.launcher.launch()).ok, false);
     assert.equal(existsSync(ownBrowserRecord(w.env)), false);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test('launch: the packaged engine opens a blank page, never the laptop mock ERP origin', async () => {
+  assert.equal(defaultUrl(false), DEFAULT_URL);
+  assert.equal(defaultUrl(true), 'about:blank');
+  assert.equal(defaultUrl(), DEFAULT_URL, 'a source checkout keeps the mock ERP default');
+  const w = world();
+  try {
+    const launcher = createLauncher({ env: w.env, spawn: (...a) => { const c = new EventEmitter(); c.pid = 6000; c.unref = () => {}; w.spawns.push({ args: a[1] }); setImmediate(() => writeFileSync(join(w.profile, 'DevToolsActivePort'), `41567\n${BPATH}\n`)); return c; },
+      access: (p) => { if (p !== join(w.bin, 'chromium')) throw new Error('ENOENT'); }, focusWorkspace: async () => {},
+      sleep: () => new Promise((r) => setImmediate(r)), now: () => 1234, defaultUrl: PACKAGED_DEFAULT_URL });
+    const r = await launcher.launch();
+    assert.equal(r.ok, true);
+    assert.deepEqual(w.spawns[0].args.slice(6), chromeArgs(w.profile, 'about:blank'));
+    assert.ok(!w.spawns[0].args.some((a) => a.includes('8765')));
   } finally {
     w.cleanup();
   }

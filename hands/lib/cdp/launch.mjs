@@ -18,13 +18,20 @@
 import { spawn as spawnCb, execFile as execFileCb } from 'node:child_process';
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { demoProfile, stateDir, stateHome } from '../paths.mjs';
+import { demoProfile, isPackagedInstall, stateDir, stateHome } from '../paths.mjs';
 import { cmdlineOf, isDemoChromeArgs, readActivePort } from './discover.mjs';
 
 /** The workspace hands-chrome opens the demo browser on (hands-chrome DEMO_WS). */
 export const DEMO_WS = 4;
 /** What the browser opens when a run names no page: the laptop mock ERP (common.sh MOCK_URL). */
 export const DEFAULT_URL = 'http://127.0.0.1:8765/odoo';
+/**
+ * The same for the maslow-hands package, which ships no mock ERP: a blank page. Nothing of ours
+ * listens on 127.0.0.1:8765 there, and whatever does is not a page the person chose.
+ */
+export const PACKAGED_DEFAULT_URL = 'about:blank';
+/** @param {boolean} [packaged] */
+export const defaultUrl = (packaged = isPackagedInstall()) => (packaged ? PACKAGED_DEFAULT_URL : DEFAULT_URL);
 /** Browsers in hands-chrome's order (find_browser). */
 export const BROWSERS = ['google-chrome-stable', 'google-chrome', 'chromium'];
 // hands-chrome waits 40 × 0.25 s for the port file.
@@ -102,8 +109,8 @@ export function chromeArgs(profile, url) {
   ];
 }
 
-/** http(s) with no spaces, as hands-chrome start requires. */
-const goodUrl = (u) => typeof u === 'string' && /^https?:\/\/\S+$/.test(u) && u.length <= 2048;
+/** http(s) with no spaces, as hands-chrome start requires, or the packaged blank page. */
+const goodUrl = (u) => u === PACKAGED_DEFAULT_URL || (typeof u === 'string' && /^https?:\/\/\S+$/.test(u) && u.length <= 2048);
 
 /**
  * `WAYLAND_DISPLAY` from the environment, else the first `wayland-<n>` socket in the runtime dir
@@ -157,6 +164,7 @@ export function createLauncher(deps = {}) {
   const focusWorkspace = deps.focusWorkspace ?? defaultFocusWorkspace;
   const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const now = deps.now ?? Date.now;
+  const startUrl = deps.defaultUrl ?? defaultUrl();
   const pids = new Set();
   let inflight = null;
 
@@ -175,7 +183,7 @@ export function createLauncher(deps = {}) {
    * @param {{url?: string}} [o]
    * @returns {Promise<{ok: true, pid: number, port: number} | {ok: false, reason: string}>}
    */
-  async function launch({ url = DEFAULT_URL } = {}) {
+  async function launch({ url = startUrl } = {}) {
     if (!goodUrl(url)) return { ok: false, reason: 'bad_url' };
     const browser = findBrowser({ env, access: deps.access });
     if (!browser) return { ok: false, reason: 'no_browser' };
