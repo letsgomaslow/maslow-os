@@ -1,0 +1,7 @@
+{
+  "host": "erp.infinitegrp.com",
+  "db": null,
+  "transport": "page",
+  "station": "floor-1",
+  "devOrigin": "http://127.0.0.1:8765"
+}

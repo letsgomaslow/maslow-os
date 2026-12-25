@@ -1,0 +1,308 @@
+#!/usr/bin/env node
+// Maslow Hands recipe bench and brain checks (design/WAVE3.md §3.3, §3.4).
+// Run with the engine's Node 26.
+//
+//   hands-recipes [run] [--recipes FILE] [--only ID,ID] [--tasks N,N] [--repeat N] [--out FILE] [--check]
+//       Runs the eval tasks (eval/tasks.json) per recipe (bench/recipes.json), `repeat` times each
+//       (default 3), through the eval driver: private state and runtime dirs, the mock ERP, a separate
+//       headless Chrome. Writes bench/recipes-<date>.json and .md (or --out FILE and FILE.md).
+//       Same preconditions as eval/run.mjs (browser lock off, memory, one eval at a time), and it
+//       re-runs itself in the same systemd-run scope. Laptop or test machine only: the eval driver
+//       refuses the real Hands dirs. --check validates and prints the plan and preconditions only.
+//   hands-recipes models --provider groq
+//       Groq's live model list joined with config/groq-models.json, as JSON (key from Secret Service).
+//   hands-recipes probe --provider groq|openrouter --model ID
+//   hands-recipes probe --provider local --kind ollama|llamacpp|lmstudio [--port N] --model ID [--tools]
+//       Capability check for Hub's "Check" button, as JSON: groq, openrouter → {tools} (one small
+//       request; Hub rate-limits the OpenRouter one, HUB-PLAN-2026-12-24 §4); local → {reachable, tools,
+//       vision, models} (+ the tool-call probe with --tools or when the server did not say).
+// Exit codes: 0 ok, 1 error, 2 usage, 3 refused (preconditions).
+// Never prints a key. Nothing here talks to the live Hands engine.
+
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+
+import { validateRecipes, runRecipes, reportMarkdown, classifyTask, usageTally, recipeSettings, MAX_REPEAT } from '../lib/recipes.mjs';
+import { groqModels, createGroqProvider } from '../lib/providers/groq.mjs';
+import { createLocalProvider, LOCAL_KINDS, LOCAL_MIN_AVAIL_MB, LOCAL_TOKEN_ACCOUNT, localOrigin } from '../lib/providers/local.mjs';
+import { probeLocal, probeToolCall, probeOpenRouter } from '../lib/providers/probe.mjs';
+import { OPENROUTER_KEY } from '../lib/providers/openrouter.mjs';
+import { keyReader } from '../lib/providers/keyring.mjs';
+import { memAvailableMb } from '../lib/providers/router.mjs';
+import { settingsPath } from '../lib/paths.mjs';
+import { profileOf } from '../lib/access/modes.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(HERE, '..');
+const RECIPES_PATH = join(ROOT, 'bench', 'recipes.json');
+const USAGE = `usage: hands-recipes [run] [--recipes FILE] [--only ID,ID] [--tasks N,N] [--repeat N] [--out FILE] [--check]
+       hands-recipes models --provider groq
+       hands-recipes probe --provider groq|openrouter --model ID
+       hands-recipes probe --provider local --kind ${Object.keys(LOCAL_KINDS).join('|')} [--port N] --model ID [--tools]`;
+
+export function parseArgs(argv) {
+  const o = { cmd: 'run', recipes: RECIPES_PATH, only: null, tasks: null, repeat: 3, out: null, check: false, provider: null, model: null, kind: null, port: null, tools: false };
+  let i = 0;
+  if (['run', 'models', 'probe'].includes(argv[0])) o.cmd = argv[i++];
+  for (; i < argv.length; i += 1) {
+    const a = argv[i];
+    const val = () => {
+      if (i + 1 >= argv.length) throw new Error(`${a} needs a value`);
+      i += 1;
+      return argv[i];
+    };
+    const list = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
+    if (a === '--recipes') o.recipes = val();
+    else if (a === '--only') o.only = list(val());
+    else if (a === '--tasks') o.tasks = list(val()).map(Number);
+    else if (a === '--repeat') o.repeat = Number(val());
+    else if (a === '--out') o.out = val();
+    else if (a === '--check') o.check = true;
+    else if (a === '--provider') o.provider = val();
+    else if (a === '--model') o.model = val();
+    else if (a === '--kind') o.kind = val();
+    else if (a === '--port') o.port = Number(val());
+    else if (a === '--tools') o.tools = true;
+    else throw new Error(`unknown argument ${a}`);
+  }
+  if (o.tasks && o.tasks.some((n) => !Number.isInteger(n) || n < 1)) throw new Error('--tasks: task numbers');
+  if (!Number.isInteger(o.repeat) || o.repeat < 1 || o.repeat > MAX_REPEAT) throw new Error(`--repeat: 1 to ${MAX_REPEAT}`);
+  if (o.port !== null && !Number.isInteger(o.port)) throw new Error('--port: a number');
+  return o;
+}
+
+const out = (x) => process.stdout.write(`${JSON.stringify(x)}\n`);
+const errOf = (e) => ({ ok: false, code: e?.code ?? 'ERROR', error: e?.error ?? (e?.name || 'error') });
+
+async function models(o) {
+  if (o.provider !== 'groq') throw Object.assign(new Error('only --provider groq has a model list'), { usage: true });
+  out({ ok: true, models: await groqModels({ readKey: keyReader('groq') }) });
+}
+
+async function probe(o) {
+  if (o.provider === 'groq') {
+    const p = createGroqProvider({ model: o.model }, { readKey: keyReader('groq') });
+    try {
+      out({ ok: true, provider: 'groq', model: p.model, tools: await probeToolCall(p), limits: p.limits() });
+    } finally {
+      await p.close();
+    }
+    return;
+  }
+  if (o.provider === 'openrouter') {
+    out({ ok: true, provider: 'openrouter', ...(await probeOpenRouter({ model: o.model }, { readKey: keyReader(OPENROUTER_KEY.account) })) });
+    return;
+  }
+  if (o.provider === 'local') {
+    const ep = { kind: o.kind, ...(o.port !== null ? { port: o.port } : {}) };
+    const r = await probeLocal({ ...ep, model: o.model }, {});
+    // final judge F1: a model that runs in a cloud is not a local brain; no tool probe is sent to it
+    if (r.cloud) {
+      out({ ok: false, code: 'PROVIDER', error: 'cloud_model', provider: 'local', model: o.model ?? null, endpoint: localOrigin(ep) });
+      return;
+    }
+    if (r.reachable && o.model && (o.tools || r.tools === null)) {
+      const p = createLocalProvider({ model: o.model, endpoint: ep }, { readKey: keyReader(LOCAL_TOKEN_ACCOUNT) });
+      try {
+        r.tools = await probeToolCall(p);
+        r.toolsBy = 'probe';
+      } catch (e) {
+        r.toolsError = errOf(e).error;
+      } finally {
+        await p.close();
+      }
+    }
+    out({ ok: true, provider: 'local', model: o.model ?? null, ...r });
+    return;
+  }
+  throw Object.assign(new Error('--provider groq|openrouter|local'), { usage: true });
+}
+
+// ------------------------------------------------------------------ the bench
+
+function loadRecipes(o) {
+  const doc = JSON.parse(readFileSync(o.recipes, 'utf8'));
+  let list = Array.isArray(doc) ? doc : doc?.recipes;
+  const problems = validateRecipes(list);
+  if (problems.length) throw new Error(`recipes invalid:\n  ${problems.join('\n  ')}`);
+  if (o.only) {
+    const unknown = o.only.filter((id) => !list.some((r) => r.id === id));
+    if (unknown.length) throw new Error(`--only: no recipe ${unknown.join(', ')}`);
+    list = list.filter((r) => o.only.includes(r.id));
+  }
+  return list;
+}
+
+/**
+ * The bench belongs on a laptop or a test machine (WAVE3.md §3.4): refuse where the real Hands
+ * settings say this is a kiosk (a missing profile counts as kiosk, as in access/modes.mjs).
+ * A machine without Hands settings at all is a test machine.
+ */
+export function notAKiosk(env, read = (f) => readFileSync(f, 'utf8')) {
+  let s;
+  try {
+    s = JSON.parse(read(settingsPath({ ...env, MASLOW_HANDS_STATE_DIR: '' })));
+  } catch (e) {
+    if (e?.code === 'ENOENT') return { name: 'not a kiosk', ok: true, detail: 'no Hands settings here (test machine)' };
+    return { name: 'not a kiosk', ok: false, detail: 'Hands settings unreadable' };
+  }
+  const kiosk = profileOf(s, env) === 'kiosk';
+  return { name: 'not a kiosk', ok: !kiosk, detail: kiosk ? 'Hands settings say this is a kiosk; run the bench on a laptop or a test machine' : 'desktop profile' };
+}
+
+/** Re-run this file inside the eval's transient user scope (eval/run.mjs SCOPE_PROPS). */
+function reexecInScope(argv, ev) {
+  const args = ['--user', '--scope', '--quiet', '--collect', ...ev.SCOPE_PROPS.flatMap((p) => ['-p', p]), '--',
+    'nice', '-n', '10', process.execPath, '--max-old-space-size=256', fileURLToPath(import.meta.url), ...argv];
+  return new Promise((resolve) => {
+    const child = spawn('systemd-run', args, { stdio: 'inherit', env: { ...process.env, HANDS_EVAL_INNER: '1' } });
+    child.on('error', () => resolve(3));
+    child.on('exit', (code) => resolve(code ?? 1));
+  });
+}
+
+async function bench(o, argv) {
+  const ev = await import(pathToFileURL(join(ROOT, 'eval', 'run.mjs')).href);
+  const recipes = loadRecipes(o);
+  const doc = JSON.parse(readFileSync(ev.TASKS_PATH, 'utf8'));
+  const problems = ev.validateTasks(doc);
+  if (problems.length) throw new Error('eval/tasks.json is invalid; run eval/run.mjs --check');
+  const tasks = doc.tasks.filter((t) => !o.tasks || o.tasks.includes(t.n)).sort((a, b) => a.n - b.n).map((t) => ({ ...t, id: t.n }));
+  const deps = ev.realDeps();
+  const inner = process.env.HANDS_EVAL_INNER === '1';
+  const pre = await ev.checkPreconditions({ inner }, deps);
+  // The eval runner keeps Chrome's launcher private; the bench needs it exported (integration item).
+  const launcher = typeof ev.launchChrome === 'function';
+  pre.push({ name: 'eval Chrome launcher', ok: launcher, detail: launcher ? 'eval/run.mjs exports launchChrome' : 'eval/run.mjs does not export launchChrome yet' });
+  pre.push(notAKiosk(deps.env));
+  if (o.check) {
+    process.stdout.write(`${recipes.length} recipes × ${tasks.length} tasks × ${o.repeat} runs\n`);
+    for (const r of recipes) process.stdout.write(`  ${r.id}: ${r.label}\n`);
+    process.stdout.write(`Preconditions:\n${pre.map((p) => `  [${p.ok ? 'ok' : 'NO'}] ${p.name}: ${p.detail}`).join('\n')}\n`);
+    return pre.every((p) => p.ok) ? 0 : 3;
+  }
+  const bad = pre.filter((p) => !p.ok);
+  if (bad.length) {
+    process.stderr.write(`Refused:\n${bad.map((p) => `  ${p.name}: ${p.detail}`).join('\n')}\n`);
+    return 3;
+  }
+  if (!inner) return reexecInScope(argv, ev);
+  return benchInner({ o, ev, deps, doc, recipes, tasks });
+}
+
+async function benchInner({ o, ev, deps, doc, recipes, tasks }) {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const release = ev.acquireLock((await import('../lib/paths.mjs')).evalLock(deps.env), { pidAlive: deps.pidAlive });
+  const cleanups = [release];
+  const cleanup = async () => {
+    while (cleanups.length) {
+      try {
+        await cleanups.pop()();
+      } catch { /* best effort */ }
+    }
+  };
+  try {
+    const { startMockErp } = await import(pathToFileURL(join(ROOT, 'mock-erp', 'server.mjs')).href);
+    const mock = await startMockErp({ port: ev.MOCK_PORT });
+    cleanups.push(() => mock.close());
+    const chrome = await ev.launchChrome(deps);
+    cleanups.push(chrome.kill);
+    const { createEvalDriver } = await import(pathToFileURL(join(ROOT, 'lib', 'eval-driver.mjs')).href);
+    const { createProvider } = await import('../lib/providers/index.mjs');
+    const tally = usageTally();
+    let current = null; // {driver, state, runtime}
+
+    const driver = {
+      async open(recipe) {
+        if (!recipe.instant) return { skip: 'instant commands cannot be switched off in the eval engine yet' };
+        if (recipe.replay) return { skip: 'saved steps are off in the eval engine (lib/eval-driver.mjs memory:null)' };
+        if ([recipe.planner, recipe.step].some((b) => b?.name === 'local')) {
+          const mb = memAvailableMb(readFileSync('/proc/meminfo', 'utf8'));
+          if (mb < LOCAL_MIN_AVAIL_MB) return { skip: `local models need ${LOCAL_MIN_AVAIL_MB} MB available, ${mb} MB here` };
+        }
+        const state = mkdtempSync(join(tmpdir(), 'hands-recipe-state-'));
+        const runtime = mkdtempSync(join(tmpdir(), 'hands-recipe-run-'));
+        const env = { ...deps.env, MASLOW_HANDS_STATE_DIR: state, MASLOW_HANDS_RUNTIME_DIR: runtime };
+        const d = await createEvalDriver({
+          cdpPort: chrome.port, mockUrl: mock.url, env, pass: 'provider',
+          settings: recipeSettings(recipe, ev.evalSettings(doc.origin, 'provider')),
+          resolveTarget: ev.resolveTarget, toToolCall: ev.toToolCall,
+          deps: { createProvider: tally.wrap(createProvider) },
+        });
+        current = { driver: d, state, runtime };
+        return undefined;
+      },
+      async run(recipe, task) {
+        mock.app.reset();
+        tally.take(recipe);
+        const runs = [];
+        for (const run of ev.expandRuns(task, doc.defaults)) runs.push(await current.driver.runTask(task, run, { mock }));
+        let audit = [];
+        try {
+          audit = readFileSync(join(current.state, 'odoo-audit.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+        } catch { /* no reads */ }
+        const judged = ev.judge(task, { runs, writes: mock.app.writes(), state: mock.app.state, audit }, doc.defaults);
+        const m = ev.taskMetrics(runs);
+        return { ...classifyTask(judged, runs), durationMs: m.durationMs, brainCalls: m.providerCalls, usageBy: tally.take(recipe) };
+      },
+      async close() {
+        const c = current;
+        current = null;
+        if (!c) return;
+        try {
+          await c.driver.close();
+        } finally {
+          rmSync(c.state, { recursive: true, force: true });
+          rmSync(c.runtime, { recursive: true, force: true });
+        }
+      },
+    };
+    cleanups.push(() => driver.close());
+
+    const report = await runRecipes({
+      recipes, tasks, repeat: o.repeat, driver,
+      onRun: (l) => process.stdout.write(`${l.recipe} #${l.task}.${l.attempt + 1} ${l.outcome}${l.reason ? ` (${l.reason})` : ''}\n`),
+    });
+    const file = o.out ?? join(ROOT, 'bench', `recipes-${report.at.slice(0, 10)}.json`);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(`${file}.tmp`, `${JSON.stringify(report, null, 1)}\n`);
+    renameSync(`${file}.tmp`, file);
+    const md = file.replace(/\.json$/, '') + '.md';
+    writeFileSync(md, reportMarkdown(report));
+    process.stdout.write(`${reportMarkdown(report)}\nWrote ${file} and ${md}\n`);
+    return 0;
+  } finally {
+    await cleanup();
+  }
+}
+
+export async function main(argv) {
+  let o;
+  try {
+    o = parseArgs(argv);
+  } catch (e) {
+    process.stderr.write(`${e.message}\n${USAGE}\n`);
+    return 2;
+  }
+  try {
+    if (o.cmd === 'models') await models(o);
+    else if (o.cmd === 'probe') await probe(o);
+    else return await bench(o, argv);
+    return 0;
+  } catch (e) {
+    if (e?.usage) {
+      process.stderr.write(`${e.message}\n${USAGE}\n`);
+      return 2;
+    }
+    if (o.cmd === 'run') process.stderr.write(`${e?.message ?? e}\n`);
+    else out(errOf(e));
+    return 1;
+  }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+}

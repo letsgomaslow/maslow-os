@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "maslow.hands",
+  "name": "Maslow Hands overlay",
+  "version": "0.1.0",
+  "author": "Maslow AI",
+  "license": "MIT",
+  "description": "Shows Maslow Hands' pointer, steps, Stop and Allow/Cancel while Hands works.",
+  "kinds": ["service"],
+  "entryPoints": { "service": "Service.qml" }
+}

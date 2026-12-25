@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "bridge": { "name": "mcp-remote", "version": "0.19.0" },
+  "connectors": {
+    "canva": {
+      "label": "Canva",
+      "url": "https://mcp.canva.com/mcp",
+      "authHosts": ["canva.com"],
+      "port": 3334,
+      "envKeys": ["MCP_REMOTE_CONFIG_DIR"],
+      "audience": "staff",
+      "patterns": {
+        "read": ["^(search|get|list)-"],
+        "staged": ["^(start-editing-transaction|perform-editing-operations|cancel-editing-transaction)$"],
+        "edit": ["^(generate|create|resize|commit-editing|upload)"],
+        "send": ["^(export|share|publish|comment|reply|invite|move)"],
+        "delete": ["delete"],
+        "block": []
+      },
+      "notes": "Canva AI Connector (official). Sign-in is OAuth in the person's browser through mcp-remote; Hands never sees the token. Tool names are kebab-case; Canva says to list them from the client, so a new name is held until it is classed. Editing-transaction steps are staged (no card); commit-editing-transaction asks once (WAVE3 2.3, verify that edits are held until commit)."
+    },
+    "miro": {
+      "label": "Miro",
+      "url": "https://mcp.miro.com/",
+      "authHosts": ["miro.com"],
+      "port": 3335,
+      "envKeys": ["MCP_REMOTE_CONFIG_DIR"],
+      "audience": "staff",
+      "patterns": {
+        "read": ["^([a-z]+_){1,2}(search|show|list|get|read|who_am_i)(_|$)", "^content_search$", "^get_brand_context$"],
+        "edit": ["^([a-z]+_){1,2}(create|update|restore)(_|$)"],
+        "send": ["_share$", "role_update$", "move_to_team$", "^board_move$", "^comment_(create|reply|resolve)$", "^blog_post_(create|update)$"],
+        "delete": ["_delete"],
+        "block": ["^import-", "^get_.*upload_url$", "_get_.*upload_url$"]
+      },
+      "notes": "Miro MCP (official), OAuth 2.1 with dynamic client registration. One team per sign-in: the person picks it on miro.com. Tool names are snake_case."
+    }
+  }
+}

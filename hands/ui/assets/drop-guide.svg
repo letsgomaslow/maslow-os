@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="128" height="128">
+  <title>Maslow Hands pointer: Drop, Guide (points, never presses).</title>
+  <defs><linearGradient id="dropg" gradientUnits="userSpaceOnUse" x1="23.1" y1="17.5" x2="48.1" y2="59.3"><stop offset="0" stop-color="#AFDFD2"/><stop offset=".32" stop-color="#6DC4AD"/><stop offset="1" stop-color="#477F70"/></linearGradient>
+  <radialGradient id="droph" gradientUnits="userSpaceOnUse" cx="28.6" cy="25.9" r="11.1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs>
+  <path d="M6 6L42.66 15.74A22 22 0 1 1 15.74 42.66Z" fill="none" stroke="#FFFFFF" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M6 6L42.66 15.74A22 22 0 1 1 15.74 42.66Z" fill="none" stroke="#121D35" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M6 6L42.66 15.74A22 22 0 1 1 15.74 42.66Z" fill="url(#dropg)"/>
+  <path d="M6 6L42.66 15.74A22 22 0 1 1 15.74 42.66Z" fill="url(#droph)"/>
+  <path d="M17.27 17.27L40.6 23.47A14 14 0 1 1 23.47 40.6Z" fill="#FFFFFF"/>
+</svg>

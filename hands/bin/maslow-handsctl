@@ -1,0 +1,88 @@
+#!/usr/bin/python3 -I
+# Maslow Hands for Hub, on the kiosk (DESIGN.md §6, design/hub.md §3).
+#
+# Runs kiosk/hands/hub/hands.py as `helper.hands` inside the installed Maslow
+# Hub helper package, so hands.py stays byte-identical to the upstream
+# helper/hands.py. Argument shape mirrors hubctl:
+#
+#   maslow-handsctl --json hands ACTION [VALUES...]
+#
+# Wave 1 (design/WAVE1-FULL-PRODUCT.md), page unlocked:
+#   hands access browser|presenter|full_desktop        (the engine checks staff and maxMode)
+#   hands grant-forget cls:<class>|web:<origin>|all
+#   hands mcp-add ID NAME stdio PROGRAM [ARGS...]      (added off, with no tools allowed)
+#   hands mcp-add ID NAME http https://…
+#   hands mcp-tool ID TOOL read|edit|send|delete|pay|block|remove
+#   hands mcp-enable ID on|off  ·  hands mcp-remove ID  ·  hands kb-index
+#
+# Wave 2 (design/WAVE2.md §7). Locked or unlocked (the engine refuses a wider mode while locked):
+#   hands preset ID  ·  hands lockdown  ·  hands memory list  ·  hands policies [reload]
+#   hands connectors  ·  hands mcp-sign-out canva|miro
+# Page unlocked:
+#   hands memory save|discard|forget ID  ·  hands memory forget-app APP_ID
+#   hands mcp-catalog-add canva|miro  ·  hands mcp-sign-in canva|miro  ·  hands mcp-save-tools canva|miro
+#
+# Wave 3 (design/WAVE3.md §7.1). Locked or unlocked:
+#   hands steer RUN (the instruction on stdin)  ·  hands orb [scale X | view side|fullscreen | reset]
+#   hands brains [refresh]
+# Page unlocked:
+#   hands brain groq [MODEL] [free|paid]  ·  hands brain local MODEL ollama|llamacpp|lmstudio [PORT]
+#   hands brain-steps PROVIDER MODEL [...] | off  ·  hands brain-check groq|local MODEL [KIND [PORT]]
+#   hands brain-free-tier groq MODEL on|off  ·  hands key-set groq (key on stdin)
+#   hands kiosk-option orb-fullscreen|same-site-writes|open-mode|open-ask on|off  ·  hands voice-approve on|off
+#     (open-mode: Open exploration as the start preset, decisions.md 2026-12-23 12:35;
+#      open-ask: Open mode's Allow cards for buy/pay/send/delete/publish/ERP save, off by default, 12:45)
+#
+# Hub 2.1 (laptop/HUB-PLAN-2026-12-24.md). Desktop profile (no kiosk toggle): no unlock; kiosk: unlocked.
+#   hands start guide|do (the goal on stdin)  ·  hands speech-set enabled|speakResults on|off
+#   hands speech-set sttModel|ttsModel MODEL  ·  hands speech-set voice NAME|default
+#   hands features get (open)  ·  hands features set voice on|off
+#   hands setup  ·  hands retire-kit [apply]   (desktops only)
+#   Widening access or turning a safety gate off on a desktop: add --confirm (Hub's confirm dialog).
+#
+# Every reply is Hub's schema-1 envelope on one line. Keys for `key-set` come on
+# stdin only. -I keeps a stray json.py in the working directory from loading.
+#
+# The engine treats this program as Hub for Hub-only socket ops (sign_in_env),
+# by matching its path in the caller's argv (lib/engine.mjs HUB_PROGRAMS).
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+HUB_ROOT = Path("/usr/lib/maslow-hub")
+
+
+def envelope(ok, payload):
+    out = {"schema": 1, "ok": ok, "command": "hands"}
+    out["data" if ok else "error"] = payload
+    print(json.dumps(out, separators=(",", ":"), sort_keys=True))
+    return 0 if ok else 1
+
+
+def main(argv):
+    args = [a for a in argv if a != "--json"]
+    if not (HUB_ROOT / "helper" / "common.py").is_file():
+        return envelope(False, {"code": "HUB_MISSING", "message": "Maslow Hub is not installed."})
+    sys.path.insert(0, str(HUB_ROOT))
+    import helper  # noqa: F401  (the installed package, so `.common` resolves)
+    from helper.common import HubError
+
+    source = Path(__file__).resolve().parent.parent / "hub" / "hands.py"
+    spec = importlib.util.spec_from_file_location("helper.hands", source)
+    hands = importlib.util.module_from_spec(spec)
+    sys.modules["helper.hands"] = hands
+    spec.loader.exec_module(hands)
+
+    try:
+        if len(args) < 2 or args[0] != "hands":
+            raise HubError("INVALID_ARGUMENTS", "Usage: maslow-handsctl --json hands ACTION [VALUES...]")
+        return envelope(True, hands.action(args[1], args[2:]))
+    except HubError as error:
+        return envelope(False, {"code": error.code, "message": error.message})
+    except Exception:  # never print a traceback (it could carry a path or a value)
+        return envelope(False, {"code": "INTERNAL", "message": "The Hands action did not complete."})
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

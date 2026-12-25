@@ -1,0 +1,8 @@
+#!/bin/sh
+# Maslow Hands launcher (DESIGN.md §0, §2 Lane 6). Pins Node 26 so a mise
+# upgrade cannot change the runtime silently, and caps the V8 heap at 128 MB
+# (the unit adds MemoryHigh=192M / MemoryMax=384M around it).
+set -eu
+NODE="${HANDS_NODE:-$HOME/.local/share/mise/installs/node/26/bin/node}"
+DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+exec "$NODE" --max-old-space-size=128 "$DIR/hands.mjs" "$@"

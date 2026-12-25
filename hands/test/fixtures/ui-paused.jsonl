@@ -1,0 +1,6 @@
+# Do run paused by a touch: Keep going / I'll take over, then stopped (takeover).
+{"v":1,"type":"ui","seq":1,"run":"r-2b3c4d5e","mode":"do","phase":"working","step":{"n":1,"say":"Typing the email"},"cursor":{"x":200,"y":340,"visible":true},"target":null,"card":null,"result":null,"answered":null,"actingAs":null}
+{"delay_ms":1500}
+{"v":1,"type":"ui","seq":2,"run":"r-2b3c4d5e","mode":"do","phase":"paused","step":{"n":1,"say":"Typing the email"},"cursor":{"x":200,"y":340,"visible":true},"target":null,"card":{"kind":"paused","by":"touch","expires_at":30000},"result":null,"answered":null,"actingAs":null}
+{"delay_ms":5000}
+{"v":1,"type":"ui","seq":3,"run":"r-2b3c4d5e","mode":"do","phase":"stopped","step":{"n":1,"say":"Typing the email"},"cursor":{"x":200,"y":340,"visible":true},"target":null,"card":null,"result":{"ok":false,"say":"Stopped. Nothing was saved."},"answered":null,"actingAs":null}

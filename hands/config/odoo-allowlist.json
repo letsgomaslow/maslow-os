@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "_help": "What erp_read may ask Odoo for (design/odoo.md §3.3, DESIGN.md Lane 8). Field names are stock Odoo 20 (guess until checked with fields_get on the instance). sensitive: masked in erp_read results, never usable in a domain or order. redact_on_screen: also hidden in the page snapshot; matched by field name alone (the page model is not known), so never set on names every model has (state, employee_id, ...). rel: the model a one-hop path may follow. forced_domain is ANDed in front of every read; {\"$uid\":true} is the signed-in user's id. enabled:false keeps a model out until the owner approves it.",
+  "models": {
+    "stock.quant": {
+      "fields": {
+        "product_id": { "rel": "product.product" },
+        "location_id": {},
+        "lot_id": {},
+        "quantity": {},
+        "reserved_quantity": {},
+        "available_quantity": {}
+      }
+    },
+    "product.product": {
+      "name_search": true,
+      "fields": {
+        "name": {},
+        "display_name": {},
+        "default_code": {},
+        "barcode": {},
+        "qty_available": {},
+        "virtual_available": {},
+        "uom_id": {},
+        "categ_id": {},
+        "list_price": { "sensitive": true, "redact_on_screen": true }
+      }
+    },
+    "sale.order": {
+      "name_search": true,
+      "fields": {
+        "name": {},
+        "display_name": {},
+        "partner_id": { "rel": "res.partner" },
+        "state": {},
+        "date_order": {},
+        "commitment_date": {},
+        "user_id": {},
+        "client_order_ref": {},
+        "invoice_status": {},
+        "amount_total": { "sensitive": true, "redact_on_screen": true }
+      }
+    },
+    "sale.order.line": {
+      "fields": {
+        "order_id": { "rel": "sale.order" },
+        "product_id": { "rel": "product.product" },
+        "name": {},
+        "product_uom_qty": {},
+        "qty_delivered": {},
+        "qty_invoiced": {}
+      }
+    },
+    "stock.picking": {
+      "name_search": true,
+      "fields": {
+        "name": {},
+        "origin": {},
+        "partner_id": { "rel": "res.partner" },
+        "picking_type_id": {},
+        "state": {},
+        "scheduled_date": {},
+        "date_done": {}
+      }
+    },
+    "account.move": {
+      "enabled": false,
+      "fields": {
+        "name": {},
+        "partner_id": { "rel": "res.partner" },
+        "move_type": {},
+        "state": {},
+        "payment_state": {},
+        "invoice_date": {},
+        "invoice_date_due": {},
+        "amount_residual": { "sensitive": true, "redact_on_screen": true }
+      }
+    },
+    "res.partner": {
+      "fields": {
+        "display_name": {},
+        "name": {},
+        "city": {},
+        "country_id": {},
+        "is_company": {},
+        "user_id": {}
+      }
+    },
+    "calendar.event": {
+      "fields": {
+        "name": {},
+        "start": {},
+        "stop": {},
+        "allday": {},
+        "location": {},
+        "partner_ids": {},
+        "user_id": {}
+      }
+    },
+    "hr.leave": {
+      "forced_domain": [["employee_id.user_id", "=", { "$uid": true }]],
+      "fields": {
+        "employee_id": { "sensitive": true },
+        "holiday_status_id": { "sensitive": true, "redact_on_screen": true },
+        "request_date_from": { "sensitive": true, "redact_on_screen": true },
+        "request_date_to": { "sensitive": true, "redact_on_screen": true },
+        "number_of_days": { "sensitive": true, "redact_on_screen": true },
+        "state": { "sensitive": true }
+      }
+    },
+    "project.task": {
+      "name_search": true,
+      "fields": {
+        "name": {},
+        "project_id": {},
+        "stage_id": {},
+        "user_ids": {},
+        "date_deadline": {},
+        "priority": {}
+      }
+    },
+    "mrp.production": {
+      "name_search": true,
+      "fields": {
+        "name": {},
+        "product_id": { "rel": "product.product" },
+        "product_qty": {},
+        "state": {},
+        "date_start": {},
+        "date_finished": {}
+      }
+    }
+  }
+}

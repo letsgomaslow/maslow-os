@@ -1,0 +1,49 @@
+# Maslow Hands
+
+Maslow Hands is the Maslow AI-OS assistant that works the screen for the person in front of it. Given a goal ("open the quote for Acme and add a 5% discount"), it reads the page or the desktop, shows a pointer and the next step, and either guides the person through it (Guide) or does the steps itself (Do). Anything that sends, pays, deletes or publishes stops at an Allow/Cancel card that only a finger on the overlay can approve. It is driven from Hub (the Hands page and setup) and from its own overlay; Maslow Voice stays installed but hidden, and Hands replaces it as the assistant.
+
+This folder is the packaged copy. The engine is a Node 26 program with no npm dependencies; the overlay is a Quickshell service plugin.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `bin/hands.mjs` | The engine and its CLI (`hands.mjs serve` runs the engine; `status`, `start`, `stop` and friends talk to a running one over `$XDG_RUNTIME_DIR/maslow-hands/hands.sock`). |
+| `bin/hands` | Kiosk launcher: starts `hands.mjs` on the mise Node 26 with the 128 MB heap cap. The packaged unit calls `/usr/bin/node` directly instead. |
+| `bin/hands-atspi`, `bin/hands-desktop-probe`, `bin/hands-kb`, `bin/hands-probe.mjs`, `bin/hands-recipes`, `bin/hands-url-catcher/` | Helpers the engine and Hub run: AT-SPI reader, desktop capability probe, knowledge-base indexer, brain probe, brain model lists and checks, and the `xdg-open` catcher for sign-in links. |
+| `bin/maslow-handsctl`, `bin/hands-uninstall` | Kiosk only. `maslow-handsctl` is the kiosk's Hub helper wrapper (it loads `kiosk/hands/hub/hands.py`, which is not in this folder; packaged installs use `/usr/bin/maslow-hubctl` from `maslow-hub`). `hands-uninstall` is the kiosk rollback. A package should not install either. |
+| `lib/` | The engine: socket server and peer checks (`lib/server/`), the agent loop and tools (`lib/agent/`), Chrome over CDP (`lib/cdp/`), desktop input and AT-SPI (`lib/desktop/`), access modes and the write gate (`lib/access/`), risk and policy rules (`lib/risk/`, `lib/policy/`), brains (`lib/providers/`), connectors and MCP (`lib/connectors/`, `lib/mcpc/`), saved steps (`lib/memory/`), speech (`lib/speech/`). `lib/types.md` is the protocol reference. |
+| `config/` | Shipped defaults (apps, connectors, model catalog, prices, Odoo allowlist). The engine reads `~/.local/state/maslow-hands/config/` first, then `/usr/share/maslow-hands/defaults/`, then this folder (`lib/paths.mjs configDirs`). |
+| `systemd/maslow-hands.service` | The packaged user unit (system Node, tree under `/usr/lib/maslow-hands`, no dev environment). Not enabled by default; Hub's setup enables it, and it stays inert until `~/.local/state/maslow-hands/enabled` exists. |
+| `ui/` | The overlay plugin, id `maslow.hands`: the pointer, the Hands bar with Stop, the Allow/Cancel card, the touch catcher and hold-to-talk. |
+| `test/` | `node --test` suites for the engine and the overlay's protocol half, plus offscreen QML tests in `test/overlay-qml/`. |
+| `THIRD_PARTY_NOTICES.md` | Notices for code and designs taken from other projects. |
+
+## How it is packaged
+
+The `maslow-hands` recipe lives in `letsgomaslow/maslow-os-pkgs`, like every other package; this folder is its source. The paths below are the ones the engine (`lib/paths.mjs`) and Hub's installer (`maslow-hub` `helper/hands_delivery.py`) expect:
+
+- `bin/`, `lib/`, `config/` and `package.json` go to `/usr/lib/maslow-hands/` (leaving out `bin/maslow-handsctl` and `bin/hands-uninstall`). The engine detects a packaged install from that root (`isPackagedInstall`).
+- Defaults a later release wants to override without touching the tree go to `/usr/share/maslow-hands/defaults/`.
+- `systemd/maslow-hands.service` goes to `/usr/lib/systemd/user/maslow-hands.service`, with no `.wants` link and no preset.
+- `ui/` goes to `/usr/share/maslow/plugins/maslow.hands/` (its `manifest.json` directly inside). The shell accepts `maslow.*` ids only from `/usr/share/maslow/plugins/<id>/`, the same place `maslow.voice` and `maslow.hub` are installed; user plugins under `~/.config/omarchy/plugins/` may not use them. Hub's setup runs `omarchy-shell shell setPluginEnabled maslow.hands true`.
+- `THIRD_PARTY_NOTICES.md` goes to `/usr/share/licenses/maslow-hands/` with the repository `LICENSE`.
+
+The runtime dependency is `nodejs` 26 or newer from `[extra]`; the overlay needs the shell's `qs.Commons` `IpcRegistry` and `ShellIpc`, Quickshell's Hyprland and Wayland modules, and `grim` for screen captures.
+
+Run the tests from this folder, one file at a time on small machines:
+
+    node --test test/engine.test.mjs
+    bash test/overlay-qml/run.sh
+
+## One overlay, two ids
+
+The same `ui/` source runs packaged as `maslow.hands` and on kiosks as the user plugin `kiosk.hands-overlay`. `Service.qml` takes its id from the directory the shell loaded it from (`Protocol.js` `pluginIdFor`): `maslow.hands` there, `kiosk.hands-overlay` for every other directory name. Its development IPC target (`omarchy-shell <id> fixture|clear|status`) and the disabled registry entry a patched Voice orb finds the bridge under (`<id>/orb-bridge`) follow that id. The engine never checks a plugin id: it recognises the overlay by its process (`/usr/bin/quickshell` or `/usr/bin/qs`, `lib/server/runs.mjs` `OVERLAY_EXES`), which is the same for both.
+
+## Kiosks
+
+The kiosks (NYC, Quakertown) do not use this copy. They run Hands from the `img-kiosk-nyc-config` repository: the engine from `kiosk/hands/` on the mise Node with its own `maslow-hands.service`, and the overlay as the user plugin `omarchy/plugins/kiosk.hands-overlay`, together with the kiosk Hub page, the Voice patch and the development tools left out here (mock ERP, eval, bench, laptop kit). Changes made here should go back to that repository too, and the other way round, until the kiosks move to the package.
+
+## License
+
+See [LICENSE](LICENSE).

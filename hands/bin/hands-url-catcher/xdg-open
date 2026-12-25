@@ -1,0 +1,42 @@
+#!/bin/sh
+# Maslow Hands URL catcher (WAVE2.md §4.2, lane connectors).
+#
+# This folder is put first in the PATH of the connector helper (mcp-remote), and
+# BROWSER points here too, so when the helper wants a browser for a sign-in it
+# runs this instead. It NEVER opens a browser. It writes the URL to the file
+# named by $HANDS_URL_CATCH (atomically, mode 0600), and Hands decides what to
+# do: open it on a desktop after checking the host, or report "Connect again".
+#
+# It always exits 0. mcp-remote treats a failed opener as a cue to try
+# /usr/bin/xdg-open, gio, x-www-browser and sensible-browser, so a non-zero exit
+# here would let a real browser open.
+
+umask 077
+url=${1-}
+out=${HANDS_URL_CATCH-}
+
+case "$url" in
+    http://*|https://*) ;;
+    *) exit 0 ;;
+esac
+[ "${#url}" -le 4096 ] || exit 0
+case "$url" in
+    *'
+'*) exit 0 ;;
+esac
+
+case "$out" in
+    /*) ;;
+    *) exit 0 ;;
+esac
+dir=${out%/*}
+[ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || exit 0
+[ ! -L "$out" ] || exit 0
+
+tmp="$out.$$.tmp"
+if printf '%s\n' "$url" > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$out" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+else
+    rm -f "$tmp" 2>/dev/null
+fi
+exit 0
