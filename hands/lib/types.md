@@ -250,7 +250,8 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
 
 /** activity.jsonl, one line per run end (§4.3); written only by log.appendActivity. */
 /** @typedef {{ts:string, run:string, source:string, mode:string, category:string|null,
- *             host:string|null, n_steps:number, outcome:'done'|'failed'|'stopped'|'blocked'}} ActivityEntry */
+ *             host:string|null, n_steps:number, outcome:'done'|'failed'|'stopped'|'blocked',
+ *             code?:string}} ActivityEntry  (code: a failed run's protocol ERROR_CODES entry only) */
 
 /** odoo-audit.jsonl (§4.4); written only by log.appendAudit. */
 /** @typedef {{ts:string, run:string, transport:'page'|'json2', model:string, method:string,

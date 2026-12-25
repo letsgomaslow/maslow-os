@@ -995,8 +995,16 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       });
     const pick = targets.find((t) => t.address === active?.address) ?? targets[0];
     // a desktop with nothing this mode may use (only a terminal open) starts its own Hands
-    // browser; launcher.ensure starts nothing on a kiosk or with the kiosk flag
-    if (!pick && profile === 'desktop') return openBrowser(o);
+    // browser; launcher.ensure starts nothing on a kiosk or with the kiosk flag. A preset that
+    // would not take a Hands browser on the focused workspace keeps NO_TARGET.
+    const presetTakesBrowser = () => {
+      try {
+        return !o.allowTarget || o.allowTarget({ route: 'cdp', workspace: active?.workspace?.id })?.ok === true;
+      } catch {
+        return false;
+      }
+    };
+    if (!pick && profile === 'desktop' && presetTakesBrowser()) return openBrowser(o);
     if (!pick) throw new HandsError('NO_TARGET', 'no window this mode allows');
     if (pick.route === 'cdp') return openBrowser(o);
     return openDesktop({ ...o, target: pick, access: { mode, profile, open } });

@@ -24,6 +24,7 @@ import { createGrants } from '../lib/access/grants.mjs';
 import { createScriptedProvider } from '../lib/providers/scripted.mjs';
 import { runLoop } from '../lib/agent/loop.mjs';
 import { createEngine, createBrowserOpener, erpOriginsFrom } from '../lib/engine.mjs';
+import { presetAllowsTarget } from '../lib/access/presets.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -127,7 +128,7 @@ test('openTarget: a desktop with no window the mode allows opens the Hands brows
       router: { start: async () => {}, close: async () => {}, touch() {}, state: () => ({ audience: 'staff', operator: 'Ana' }), providerForRun: async () => createScriptedProvider() },
       openBrowser: async () => { opened.push('cdp'); return { route: 'cdp' }; },
       openDesktop: async (o) => { opened.push(o.target.address); return { route: 'desktop' }; },
-      hypr: async (cmd) => (cmd === 'activewindow' ? { address: '0xt' } : hy[cmd]),
+      hypr: async (cmd) => (cmd === 'activewindow' ? { address: '0xt', workspace: { id: 4 } } : hy[cmd]),
       gateCheck: async () => ({ ok: false, reason: 'no_port' }),
       demoPids: () => [],
       watchRun: () => ({ close() {} }),
@@ -139,6 +140,15 @@ test('openTarget: a desktop with no window the mode allows opens the Hands brows
   assert.deepEqual(await open('full_desktop'), { route: 'cdp' });
   assert.deepEqual(await open('presenter'), { route: 'cdp' });
   assert.deepEqual(opened, ['cdp', 'cdp']);
+  // a preset that keeps Hands off the focused workspace (or names other web apps) keeps the refusal
+  const narrow = (preset) => e.runs.d.openTarget({ access: { mode: 'full_desktop' }, allowTarget: (tg) => presetAllowsTarget(tg, preset) });
+  await assert.rejects(narrow({ workspaces: [3], apps: null }), (err) => err.code === 'NO_TARGET');
+  await assert.rejects(narrow({ workspaces: null, apps: ['web:https://erp.example'] }), (err) => err.code === 'NO_TARGET');
+  await assert.rejects(e.runs.d.openTarget({ access: { mode: 'full_desktop' }, allowTarget: () => { throw new Error('x'); } }), (err) => err.code === 'NO_TARGET');
+  assert.deepEqual(await narrow({ workspaces: [4], apps: null }), { route: 'cdp' });
+  assert.deepEqual(await narrow({ workspaces: null, apps: ['libreoffice'] }), { route: 'cdp' });
+  assert.equal(opened.length, 4);
+  opened.length = 2;
   // the kiosk profile keeps the refusal
   state.settings = baseSettings({ access: { maxMode: 'full_desktop' } });
   await assert.rejects(open('full_desktop'), (err) => err.code === 'NO_TARGET');
