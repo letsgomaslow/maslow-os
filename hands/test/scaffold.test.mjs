@@ -318,6 +318,21 @@ test('appendActivity: whitelisted fields only, 0600, rotation at 1000 lines', ()
   }
 });
 
+test('appendActivity: a failed run keeps its protocol error code, nothing else does', () => {
+  const dir = tmp();
+  try {
+    const env = { MASLOW_HANDS_STATE_DIR: join(dir, 'state') };
+    assert.equal(appendActivity({ run: RUN, outcome: 'failed', code: 'NO_TARGET' }, { env }).code, 'NO_TARGET');
+    assert.equal(appendActivity({ run: RUN, outcome: 'failed', code: 'CDP_GATE' }, { env }).code, 'CDP_GATE');
+    assert.equal('code' in appendActivity({ run: RUN, outcome: 'failed', code: 'secret text' }, { env }), false);
+    assert.equal('code' in appendActivity({ run: RUN, outcome: 'failed', code: 'MADE_UP' }, { env }), false);
+    assert.equal('code' in appendActivity({ run: RUN, outcome: 'done', code: 'NO_TARGET' }, { env }), false);
+    assert.equal('code' in appendActivity({ run: RUN, outcome: 'failed' }, { env }), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('appendActivity: rotation at 512 KB', () => {
   const dir = tmp();
   try {

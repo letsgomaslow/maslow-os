@@ -1452,6 +1452,7 @@ export class RunManager {
       (this.d.appendActivity ?? ((e) => defaultAppendActivity(e, { env: this.d.env })))({
         run: run.id, source: run.source, mode: run.mode, category: run.category,
         host: run.host ?? undefined, n_steps: run.step, outcome,
+        ...(outcome === 'failed' && ev.code ? { code: ev.code } : {}),
         ...(run.preset ? { preset: run.preset.id } : {}),
         ...(run.replay ? { memory: (({ replayed, healed }) => ({ replayed, healed }))(run.replay.stats()) } : {}),
       });

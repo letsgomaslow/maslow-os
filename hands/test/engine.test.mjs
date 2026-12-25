@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createEngine, createBrowserOpener, isHubPeer, HUB_PROGRAMS, browserStateOf } from '../lib/engine.mjs';
-import { request, stream } from '../lib/server/socket.mjs';
+import { request, stream, HandsError } from '../lib/server/socket.mjs';
 import { createScriptedProvider } from '../lib/providers/scripted.mjs';
 import { parseArgs } from '../bin/hands.mjs';
 import { CHECK_PROVIDER_MIN_S } from '../lib/protocol.mjs';
@@ -78,6 +78,21 @@ function setup({ calls = [], s = settings(), routerOver = {}, extraDeps = {} } =
 
 const call = (name, args) => ({ name, args });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('engine: a run that cannot open its target writes the failure code to its activity line', async () => {
+  const t = setup({ extraDeps: { openBrowser: async () => { throw new HandsError('NO_TARGET', 'no window this mode allows'); } } });
+  await t.engine.start();
+  try {
+    const r = await request({ op: 'start', goal: 'confirm', mode: 'do', target: 'demo', origin: { by: 'cli' } }, { path: t.path });
+    assert.equal(r.ok, true);
+    for (let k = 0; k < 500 && !t.rec.activity.length; k++) await sleep(10);
+    assert.equal(t.rec.activity[0].outcome, 'failed');
+    assert.equal(t.rec.activity[0].code, 'NO_TARGET');
+  } finally {
+    await t.engine.stop();
+    t.done();
+  }
+});
 
 test('engine: status file, a Do run over the socket, Allow from the overlay', async () => {
   const t = setup({ calls: [call('click', { i: 1, say: 'Confirming' }), call('done', { say: 'Done' })] });

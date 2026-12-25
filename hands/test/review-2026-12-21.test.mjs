@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -109,6 +109,44 @@ test('#1/#7: openTarget refuses a demo Chrome with a failed gate, and a kiosk wi
   state.active = '0xc';
   state.gate = { ok: false, reason: 'hands_flag_off' };
   await assert.rejects(open('presenter'), (err) => err.code === 'CDP_GATE' && err.reason === 'hands_flag_off');
+  assert.equal(opened.length, 2);
+});
+
+test('openTarget: a desktop with no window the mode allows opens the Hands browser; a kiosk still says NO_TARGET', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'hands-rv-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { MASLOW_HANDS_RUNTIME_DIR: join(root, 'run'), MASLOW_HANDS_STATE_DIR: join(root, 'state'), HOME: root };
+  const state = { settings: baseSettings({ profile: 'desktop', access: { maxMode: 'full_desktop' } }) };
+  const opened = [];
+  // only a terminal is on screen, and terminals are never targets
+  const hy = { clients: [client('0xt', 70, 'Alacritty', 'bash')], monitors: MON, workspaces: WS };
+  const e = createEngine({
+    env,
+    deps: {
+      loadSettings: () => ({ settings: state.settings, error: null, enabled: true, revision: 1 }),
+      router: { start: async () => {}, close: async () => {}, touch() {}, state: () => ({ audience: 'staff', operator: 'Ana' }), providerForRun: async () => createScriptedProvider() },
+      openBrowser: async () => { opened.push('cdp'); return { route: 'cdp' }; },
+      openDesktop: async (o) => { opened.push(o.target.address); return { route: 'desktop' }; },
+      hypr: async (cmd) => (cmd === 'activewindow' ? { address: '0xt' } : hy[cmd]),
+      gateCheck: async () => ({ ok: false, reason: 'no_port' }),
+      demoPids: () => [],
+      watchRun: () => ({ close() {} }),
+      peerOf: async () => null,
+      status: { update() {}, view: (x) => x, get: () => ({}), close() {} },
+    },
+  });
+  const open = (mode) => e.runs.d.openTarget({ access: { mode } });
+  assert.deepEqual(await open('full_desktop'), { route: 'cdp' });
+  assert.deepEqual(await open('presenter'), { route: 'cdp' });
+  assert.deepEqual(opened, ['cdp', 'cdp']);
+  // the kiosk profile keeps the refusal
+  state.settings = baseSettings({ access: { maxMode: 'full_desktop' } });
+  await assert.rejects(open('full_desktop'), (err) => err.code === 'NO_TARGET');
+  // and so does a desktop profile with the Omarchy kiosk flag set
+  state.settings = baseSettings({ profile: 'desktop', access: { maxMode: 'full_desktop' } });
+  mkdirSync(join(root, '.local/state/omarchy/toggles'), { recursive: true });
+  writeFileSync(join(root, '.local/state/omarchy/toggles/kiosk'), '');
+  await assert.rejects(open('full_desktop'), (err) => err.code === 'NO_TARGET');
   assert.equal(opened.length, 2);
 });
 

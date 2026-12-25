@@ -259,6 +259,27 @@ Item {
       wait(30)
     }
 
+    function test_workspace_one_hides_the_bar_only_on_a_kiosk() {
+      top.status("desktop", { enabled: false, state: "idle", heard: null, error: null })
+      tryVerify(function() { return !svc.kioskFlag && svc.statusProfile === "desktop" }, 1000)
+      Bus.workspace = 1
+      top.ui({ run: "r-66666666", mode: "do", phase: "working", step: { n: 1, say: "Opening Quotes" } })
+      tryVerify(function() { return svc.shown }, 1000, "desktop: the bar shows on workspace 1")
+      verify(svc.winObj.visible)
+      // the kiosk flag wins at once
+      top.setFile(top.flagPath, "")
+      tryVerify(function() { return !svc.shown }, 1000, "kiosk flag: hidden on workspace 1")
+      top.setFile(top.flagPath, undefined)
+      tryVerify(function() { return !svc.kioskFlag }, 1000, "flag gone")
+      top.status("kiosk", { enabled: false, state: "idle", heard: null, error: null })
+      wait(30)
+      verify(!svc.shown, "kiosk profile: hidden on workspace 1")
+      Bus.workspace = 4
+      tryVerify(function() { return svc.shown }, 1000, "other workspaces: shown as always")
+      top.ui({ run: "r-66666666", mode: "do", phase: "idle", step: null })
+      wait(30)
+    }
+
     // sorted last: the engine goes away
     function test_zz_engine_gone() {
       top.status("desktop", speechOn({}))

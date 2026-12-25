@@ -793,6 +793,14 @@ test('hold-to-talk: listen requests, the speech block, the desktop-only gate, th
   assert.equal(P.micAllowed('desktop', false, { enabled: false }), false);
   assert.equal(P.micAllowed('desktop', false, null), false);
 
+  // panel safety rule 4: workspace 1 hides the bar on a kiosk only
+  assert.equal(P.workspaceHides(1, 'kiosk', false), true);
+  assert.equal(P.workspaceHides(1, '', false), true, 'no profile known: a kiosk');
+  assert.equal(P.workspaceHides(1, 'desktop', true), true, 'the kiosk flag wins');
+  assert.equal(P.workspaceHides(1, 'desktop', undefined), true, 'flag unknown counts as set');
+  assert.equal(P.workspaceHides(1, 'desktop', false), false);
+  assert.equal(P.workspaceHides(4, 'kiosk', true), false);
+
   // the hold: slop around the 64 px button
   assert.ok(P.MIC_SIZE >= 56, 'a touch-sized target');
   assert.equal(P.micInside(32, 32, 64, 64), true);

@@ -294,6 +294,14 @@ function micAllowed(profile, kioskFlag, speech) {
   return profile === "desktop" && kioskFlag === false && isObj(speech) && speech.enabled === true
 }
 
+/**
+ * Panel safety rule 4: workspace 1 (the kiosk app) hides the bar. On the desktop profile, with the
+ * kiosk flag known to be absent, workspace 1 is an ordinary workspace and hides nothing.
+ */
+function workspaceHides(workspace, profile, kioskFlag) {
+  return workspace === 1 && !(profile === "desktop" && kioskFlag === false)
+}
+
 /** A finger at (x, y) on a w x h button still holds it (up to `slop` px outside). */
 function micInside(x, y, w, h, slop) {
   var s = num(slop) ? slop : MIC_SLOP

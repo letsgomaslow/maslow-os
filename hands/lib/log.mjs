@@ -8,7 +8,7 @@
 import { mkdirSync, appendFileSync, statSync, readFileSync, renameSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { activityPath, auditPath, stepsPath } from './paths.mjs';
-import { RUN_ID_RE, SOURCES, MODES, CATEGORIES, OUTCOMES } from './protocol.mjs';
+import { RUN_ID_RE, SOURCES, MODES, CATEGORIES, OUTCOMES, ERROR_CODES } from './protocol.mjs';
 
 export const ROTATE_LINES = 1000;
 export const ROTATE_BYTES = 512 * 1024;
@@ -101,11 +101,11 @@ const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n : 0);
 
 /**
  * Append one run-end line to activity.jsonl (§4.3). Only
- * `{ts, run, source, mode, category, host, n_steps, outcome}` are written;
+ * `{ts, run, source, mode, category, host, n_steps, outcome}` (and a failed run's `code`) are written;
  * anything else in `entry` is dropped. `host` may be a URL; only its host is kept.
  * Rotates at 1000 lines or 512 KB.
  * @param {{ts?:string, run:string, source?:string, mode?:string, category?:string|null,
- *          host?:string, n_steps?:number, outcome:string}} entry
+ *          host?:string, n_steps?:number, outcome:string, code?:string}} entry
  * @param {{env?: NodeJS.ProcessEnv, path?: string, fs?: object, now?: () => string}} [opts]
  * @returns {object} the record written
  */
@@ -135,6 +135,8 @@ export function appendActivity(entry, opts = {}) {
   // WAVE2 §1.2, §2: the preset the run ran under, and how many saved steps it replayed
   if (presetId(entry.preset)) record.preset = presetId(entry.preset);
   if (entry.memory && typeof entry.memory === 'object') record.memory = { replayed: count(entry.memory.replayed), healed: count(entry.memory.healed) };
+  // a failed run's error code (NO_TARGET, CDP_GATE …), so the Hub can say why; protocol codes only
+  if (record.outcome === 'failed' && ERROR_CODES.includes(entry.code)) record.code = entry.code;
   appendJsonLine(path, record, fs);
   return record;
 }

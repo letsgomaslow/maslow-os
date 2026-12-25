@@ -21,7 +21,8 @@ import "Protocol.js" as P
 //    subtracted last, after everything else is added.
 // 2. If the engine goes silent for 6 s while a run is on, the window unmaps.
 // 3. The touch catcher is in the mask for at most 120 s at a time.
-// 4. Nothing shows while workspace 1 (the kiosk app) is focused.
+// 4. Nothing shows while workspace 1 (the kiosk app) is focused (on the desktop profile, with
+//    the kiosk flag known absent, workspace 1 is an ordinary workspace).
 // 5. Card buttons ignore taps for 600 ms after the card appears.
 // 6. All text is PlainText; card wording comes only from the engine.
 // 7. Answers carry the card nonce; the engine stamps by:"touch".
@@ -163,7 +164,7 @@ Item {
     }
   }
 
-  readonly property bool shown: live && ui.phase !== "idle" && !silent && workspace !== 1
+  readonly property bool shown: live && ui.phase !== "idle" && !silent && !P.workspaceHides(workspace, statusProfile, kioskFlag)
                                 && !(resultKey.length && dismissedKey === resultKey)
   onShownChanged: {
     if (!shown) {
