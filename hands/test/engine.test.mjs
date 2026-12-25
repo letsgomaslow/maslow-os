@@ -331,6 +331,32 @@ test('browser link: Guide and dry_run never set up the actor or send input', asy
   }
 });
 
+// 2026-12-25 laptop: a desktop Open Guide run (runs.mjs passes guideNav) may open a site; it
+// gets an actor for that one kind, inside the netgate window, and still never taps or types.
+test('browser link: a Guide run with guideNav opens a site in the act window and nothing else', async () => {
+  const rec = [];
+  const f = cdpFakes(rec);
+  f.deps.setupActor = async () => {
+    rec.push('setupActor');
+    return { press: async (i) => rec.push(['press', i]), type: async () => rec.push('type'), key: async () => rec.push('key'), scroll: async () => rec.push('scroll'),
+      follow: async () => rec.push('follow'), openSite: async (url) => rec.push(['openSite', url]),
+      endAct: () => rec.push('endAct'), isOwnInput: () => false, close: async () => rec.push('actor.close') };
+  };
+  const open = createBrowserOpener({ loadSettings: loadSettings(), deps: f.deps });
+  const b = await open({ mode: 'guide', guideNav: true, ...hooks });
+  const snap = await b.observe();
+  const permit = { writes: 0, methods: [], anyWrite: false };
+  const r = await b.act({ kind: 'open_site', url: 'https://en.wikipedia.org/' }, { snapshot: snap, assessment: { permit }, ctx: {} });
+  assert.equal(r.ok, true);
+  const i = rec.findIndex((x) => Array.isArray(x) && x[0] === 'open');
+  assert.deepEqual(rec.slice(i, i + 3), [['open', permit], ['openSite', 'https://en.wikipedia.org/'], 'waitIdle']);
+  for (const action of [{ kind: 'click', i: 1 }, { kind: 'type', i: 1, text: 'x' }, { kind: 'key', key: 'Enter' }, { kind: 'scroll', dir: 'down' }, { kind: 'navigate', link: 1 }]) {
+    await assert.rejects(b.act(action, { snapshot: snap, assessment: { permit }, ctx: {} }), { code: 'NOT_ALLOWED' }, action.kind);
+  }
+  assert.ok(!rec.some((x) => (Array.isArray(x) && x[0] === 'press') || ['type', 'key', 'scroll', 'follow'].includes(x)), 'no input in Guide');
+  await b.close();
+});
+
 test('browser link: a Do act runs inside one netgate window closed after settle', async () => {
   const rec = [];
   const f = cdpFakes(rec);

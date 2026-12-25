@@ -268,7 +268,9 @@ export function assess(action, snapshot, ctx) {
   // wave 3 (WAVE3.md §1.3, §1.5): open an allowed site; wait (no input, no act window)
   if (kind === 'wait') return result('auto', 'standardInput', 'wait');
   if (kind === 'open_site') {
-    if (mode === 'guide') return result('block', 'navigation', 'guide_mode');
+    // 2026-12-25 (owner: desktop is full control): a desktop Open Guide run may open a site; it is
+    // navigation, checked below as in Do. A kiosk Guide, or a desktop one outside Open, may not.
+    if (mode === 'guide' && !(ctx.open === true && ctx.profile === 'desktop')) return result('block', 'navigation', 'guide_mode');
     if (!originAllowed(action.url ?? '', settings, { cdpPort: ctx.cdpPort ?? null, anySite: ctx.open === true })) return result('block', 'navigation', 'site_not_allowed');
     let to = null;
     try {

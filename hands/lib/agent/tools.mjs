@@ -143,11 +143,20 @@ export const EXTRA_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
 export const GUIDE_TOOLS = Object.freeze(['highlight', 'ask', 'done', 'fail']);
 
 /**
+ * Whether a Guide run may open a site (open_site): the desktop profile in Open, in the Hands
+ * browser (2026-12-25, owner: desktop is full control). A kiosk, or a desktop outside Open, never.
+ * @param {{route?:string, open?:boolean, profile?:string}} o
+ */
+export const guideOpensSites = ({ route = 'dom', open = false, profile = 'kiosk' } = {}) => route !== 'desktop' && open === true && profile === 'desktop';
+
+/**
  * The declarations a brain is offered for one run (R2#13; DESIGN §3, §8): what
  * the mode and the audience's brain allow, nothing more. Every list the brain
  * sees (API tools, the subscription brain's MCP tools/list) comes from here, and
  * the loop refuses a call to anything else.
- * - Guide: highlight, ask, done, fail (never an input tool).
+ * - Guide: highlight, ask, done, fail (never an input tool). On the desktop profile in Open
+ *   (2026-12-25, owner: desktop is full control) also open_site, so Guide can leave a blank start
+ *   page: navigation, checked as in Do; a kiosk Guide stays as it was.
  * - Do and dry_run: the input tools, highlight, ask, done, fail.
  * - `erp_read` only when the brain that runs may see ERP data (`erp:true`: a
  *   paid, no-retention brain for this audience, decisions.md; Guide never reads).
@@ -159,10 +168,13 @@ export const GUIDE_TOOLS = Object.freeze(['highlight', 'ask', 'done', 'fail']);
  * @param {{erp?:boolean, route?:string, images?:boolean, look?:boolean, windows?:boolean, lookup?:boolean, extra?:object[]}} [scope]
  *   `erp` defaults to false: offered only when said
  */
-export function toolsFor(mode, { erp = false, route = 'dom', images = false, look = images, windows = false, lookup = false, extra = [], open = false } = {}) {
+export function toolsFor(mode, { erp = false, route = 'dom', images = false, look = images, windows = false, lookup = false, extra = [], open = false, profile = 'kiosk' } = {}) {
   const wide = (names) => WIDE_DECLS.filter((d) => names.includes(d.name));
   const knowledge = lookup ? wide(['lookup']) : [];
-  if (mode === 'guide') return [...TOOL_DECLS.filter((d) => GUIDE_TOOLS.includes(d.name)), ...knowledge];
+  if (mode === 'guide') {
+    const reach = guideOpensSites({ route, open, profile }) ? [OPEN_SITE_DECL] : [];
+    return [...TOOL_DECLS.filter((d) => GUIDE_TOOLS.includes(d.name)), ...reach, ...knowledge];
+  }
   const extras = (Array.isArray(extra) ? extra : []).filter((d) => d && EXTRA_NAME_RE.test(d.name) && !TOOL_NAMES.includes(d.name));
   const win = windows ? wide(['focus_window']) : [];
   if (route === 'desktop') {

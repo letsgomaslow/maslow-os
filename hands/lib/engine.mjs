@@ -148,7 +148,9 @@ const FRESH_WAIT_REASONS = new Set(['no_demo_window', 'unmapped']);
 /**
  * The per-run Chrome link used by RunManager (`openBrowser`). Every CDP piece
  * is a dependency so tests can check, without Chrome, that Guide and dry_run
- * never set up the actor (no Input.*, no navigation).
+ * never set up the actor (no Input.*, no navigation). One exception (2026-12-25, owner: desktop
+ * is full control): a desktop Open Guide run (`guideNav`, decided by runs.mjs) gets an actor that
+ * may only open a site (open_site, in the netgate's act window); it still never taps or types.
  *
  * `launcher` (cdp/launch.mjs) lets the desktop profile start its own Hands browser when a run
  * opens and none is up; `ensureBrowser` is that one step. A caller that brings its own
@@ -187,7 +189,9 @@ export function createBrowserOpener({ env = process.env, loadSettings, launcher 
   };
   x.ensureBrowser = deps.ensureBrowser ?? (deps.gateCheck ? x.gateCheck : () => launcher.ensure({ gate: x.gateCheck, profile: profileNow() }));
 
-  return async function openBrowser({ mode, onEnd, onTouch, onIdle, taint, onDialog, anySite = false }) {
+  return async function openBrowser({ mode, onEnd, onTouch, onIdle, taint, onDialog, anySite = false, guideNav = false }) {
+    // a Guide run that may open a site (desktop Open only); its actor takes open_site and nothing else
+    const navOnly = mode === 'guide' && guideNav === true;
     // wave 3 §1.1: the page text budget for this profile (or the owner's), same-site frames read
     // final judge F2: a free Groq brain gets a smaller page (settings.mjs snapshotBudget)
     const snapOpts = () => ({ viewportOnly: true, ...snapshotBudget(loadSettings().settings), frames: true });
@@ -262,8 +266,9 @@ export function createBrowserOpener({ env = process.env, loadSettings, launcher 
       let watcher = null;
       /** Bind an actor (Do only), a netgate, the network tracker and the pointer watch to `sess`. */
       const bind = async (sess) => {
-        // Guide and dry_run never get an actor: no Input.*, no navigation (§1 step 5).
-        const a = mode === 'do'
+        // Guide and dry_run never get an actor: no Input.*, no navigation (§1 step 5); a navOnly
+        // Guide run gets one for open_site only (act() refuses every other kind).
+        const a = mode === 'do' || navOnly
           ? await x.setupActor(sess, {
             pointer: rulesFor(win.url)?.pointer, onEnd: (code) => onEnd(code), onDialog: (d) => onDialog?.(d),
             ...(follower ? { onNewTarget: (info) => follower.onNewTarget(info) } : {}),
@@ -574,6 +579,7 @@ export function createBrowserOpener({ env = process.env, loadSettings, launcher 
         async act(action, { snapshot: snap, assessment, ctx, signal = null }) {
           await settled();
           if (!actor) throw new HandsError('NOT_ALLOWED', 'no input outside Do');
+          if (navOnly && action?.kind !== 'open_site') throw new HandsError('NOT_ALLOWED', 'no input outside Do');
           await this.readyToAct(snap);
           // The act window belongs to this tab's actor and gate, even if the run follows a new tab.
           const a0 = actor;
@@ -657,7 +663,7 @@ export function createBrowserOpener({ env = process.env, loadSettings, launcher 
         },
         async close({ erpReset = false } = {}) {
           // §8.7: Hands' own ERP sign-out, the one allowed use of RESET_PATH.
-          if (erpReset && actor && last && rulesFor(last.url)?.erp) {
+          if (erpReset && actor && !navOnly && last && rulesFor(last.url)?.erp) {
             ng.openResetWindow();
             try {
               await session.send('Page.navigate', { url: new URL(RESET_PATH, last.origin).href });

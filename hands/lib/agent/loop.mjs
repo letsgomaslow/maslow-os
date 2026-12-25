@@ -19,7 +19,7 @@ import { BLOCK_ALWAYS } from '../risk/floor.mjs';
 import { blockedSay } from '../risk/categories.mjs';
 import { fingerprint as defaultFingerprint, sameTarget as defaultSameTarget, elementAt } from '../risk/policy.mjs';
 import { safeText } from '../log.mjs';
-import { toAction, toolsFor } from './tools.mjs';
+import { toAction, toolsFor, guideOpensSites } from './tools.mjs';
 import { systemPrompt, observation, compactObservation, goalText, fence } from './prompt.mjs';
 import { OMITTED_NOTE } from '../providers/images.mjs';
 import { estimateImageTokens } from '../perceive/policy.mjs';
@@ -186,7 +186,7 @@ export async function runLoop({ goal, mode, deps }) {
   let system = promptFor(scope0);
   let systemRoute = scope0.route ?? 'dom';
   // R2#13: only what this mode and this audience's brain allow is offered, and only that is accepted.
-  let tools = toolsFor(mode, { erp: d.erpTools === true, ...scope0, open: d.open?.() === true });
+  let tools = toolsFor(mode, { erp: d.erpTools === true, ...scope0, open: d.open?.() === true, profile: d.profile });
   let extraNames = new Set((scope0.extra ?? []).map((t) => t.name));
   let lookNext = false;
   const history = [{ role: 'user', text: goalText(goal) }];
@@ -303,7 +303,9 @@ export async function runLoop({ goal, mode, deps }) {
       // A wrong index, a link off the allowlist, an input tool in Guide …: tell the brain.
       return { ok: false, error: `refused (${safeText(a.reason, 40)})` };
     }
-    if (mode === 'guide' && action.kind !== 'highlight') return { ok: false, error: 'Guide mode: use highlight' };
+    // 2026-12-25: a desktop Open Guide run may also open a site (navigation; never a tap or a key)
+    const guideOpen = action.kind === 'open_site' && snapshot?.route !== 'desktop' && guideOpensSites({ open: d.open?.() === true, profile: d.profile });
+    if (mode === 'guide' && action.kind !== 'highlight' && !guideOpen) return { ok: false, error: 'Guide mode: use highlight' };
     if (mode === 'dry_run') {
       return { ok: true, dry_run: true, note: a.level === 'confirm' ? 'would ask the visitor to allow' : 'would do it' };
     }
@@ -480,7 +482,7 @@ export async function runLoop({ goal, mode, deps }) {
       // The route can change with focus_window (Chrome ↔ a native app): offer that route's tools.
       if (d.toolScope) {
         const sc = scopeNow();
-        tools = toolsFor(mode, { erp: d.erpTools === true, ...sc, open: d.open?.() === true });
+        tools = toolsFor(mode, { erp: d.erpTools === true, ...sc, open: d.open?.() === true, profile: d.profile });
         extraNames = new Set((sc.extra ?? []).map((t) => t.name));
         if ((sc.route ?? 'dom') !== systemRoute) {
           systemRoute = sc.route ?? 'dom';

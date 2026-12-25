@@ -176,6 +176,9 @@ const codeOf = (e) => (typeof e?.code === 'string' && ERROR_CODES.includes(e.cod
  */
 export const openNoAsk = (run, settings) => presetOpen(run?.preset)
   && (run?.profile === 'desktop' ? settings?.openAsk === false : settings?.openAsk !== true);
+
+/** A Guide run that may open a site: the desktop profile under an Open preset (2026-12-25). */
+export const guideNav = (run) => run?.mode === 'guide' && run?.profile === 'desktop' && presetOpen(run?.preset);
 const words = (s) => String(s ?? '').trim().split(/\s+/).filter(Boolean).length;
 
 /**
@@ -718,6 +721,8 @@ export class RunManager {
         run: run.id, mode: run.mode,
         // Open mode: the Hands browser's netgate and tab follower take any public site (engine.mjs)
         anySite: presetOpen(run.preset),
+        // 2026-12-25 (owner: desktop is full control): a desktop Open Guide run may open a site
+        ...(guideNav(run) ? { guideNav: true } : {}),
         // wave 1: the access mode decides which window (WAVE1 §1); the desktop route reports the person's mouse
         // O2 review #2: `open` keeps an Open run off the kiosk app (modes.mjs outsideReason)
         access: { mode: run.accessMode, profile: run.profile, open: presetOpen(run.preset) },
@@ -1081,6 +1086,8 @@ export class RunManager {
         brain: brainRow(settings) ?? null,
         // Open mode (decisions.md 2026-12-23 12:35): the preset this run started under, never settings
         open: presetOpen(run.preset),
+        // 2026-12-25: the device profile (a desktop Open Guide run may open a site)
+        profile: run.profile,
       };
     };
 
@@ -1251,7 +1258,23 @@ export class RunManager {
       };
     } else if (run.mode === 'guide') {
       // Guide touches nothing: highlight and wait for the visitor's own trusted tap.
-      act = async (action, { snapshot }) => {
+      act = async (action, { snapshot, assessment, label }) => {
+        // 2026-12-25: a desktop Open Guide run opens a site in an act window, as Do does (the
+        // netgate and act.openSite check it); nothing else reaches the page.
+        if (action.kind === 'open_site' && guideNav(run) && b.route !== 'desktop') {
+          try {
+            const res = await b.act(action, { snapshot, assessment, ctx: ctxFor(snapshot), signal: run.ac.signal });
+            const net = res?.net && typeof res.net === 'object' && Object.values(res.net).some((v) => v > 0) ? res.net : null;
+            if (net) this.#auditStep(run, action, assessment, label ?? null, null, net);
+            if (res && typeof res === 'object' && 'net' in res) {
+              const { net: _n, ...rest } = res;
+              return rest;
+            }
+            return res;
+          } finally {
+            if (this.run === run) this.#setUi({ phase: 'working', target: null });
+          }
+        }
         if (action.kind !== 'highlight') throw new HandsError('NOT_ALLOWED', 'guide mode');
         // Guide never scrolls (§1 step 5). A target under the overlay's bar, card or orb cannot
         // take the visitor's tap, so ask them to scroll it up instead, then look again.

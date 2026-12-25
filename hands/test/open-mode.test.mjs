@@ -408,9 +408,9 @@ function fakeConn(peer = null) {
 }
 
 /** A run on a public shop page in the Hands browser, under `presetId`. */
-function shopHarness({ presetId = 'open', calls, openAsk, profile, pages = null }) {
+function shopHarness({ presetId = 'open', calls, openAsk, profile, pages = null, mode }) {
   const s = settingsFor({ provider: { name: 'scripted', model: 'scripted', dataTier: 'paid' }, presets: { boot: 'open' },
-    ...(openAsk === undefined ? {} : { openAsk }), ...(profile ? { profile } : {}) });
+    ...(openAsk === undefined ? {} : { openAsk }), ...(profile ? { profile } : {}), ...(mode ? { mode } : {}) });
   const rec = { acts: [], opened: [], observed: 0 };
   // `pages`: the URLs observe() shows in turn (the last one repeats); default the shop checkout
   const next = () => {
@@ -586,4 +586,80 @@ test('the same run under Browser only is refused at the site gate (nothing acted
   assert.equal(h.rec.opened[0].anySite, false);
   assert.equal(h.rec.acts.length, 0);
   assert.equal([...h.events.sent].reverse().find((e) => e.type === 'failed')?.code, 'SITE_NOT_ALLOWED');
+});
+
+// ---- 2026-12-25 laptop: a typed Guide goal from the blank start page ------------------------
+// Guide had no way off the Hands browser's start page (no open_site, no links), so every typed
+// Guide goal failed at step 0 ("This page has no links or address bar I can use"). On a desktop in
+// Open, Guide may open a site (navigation, checked as in Do); it still never taps or types. A kiosk
+// Guide, and a desktop Guide outside Open, stay highlight-only.
+
+test('desktop Open Guide: open_site is offered and the prompt says how to reach the site; kiosk Guide unchanged', () => {
+  const names = (o) => toolsFor('guide', o).map((d) => d.name);
+  const g = toolsFor('guide', { open: true, profile: 'desktop' });
+  assert.deepEqual(g.map((d) => d.name), ['highlight', 'ask', 'done', 'fail', 'open_site']);
+  assert.match(g.find((d) => d.name === 'open_site').description, /any public website/i);
+  assert.ok(!g.some((d) => ['click', 'type', 'key', 'scroll', 'navigate'].includes(d.name)), 'never an input tool');
+  assert.deepEqual(names({ open: true }), ['highlight', 'ask', 'done', 'fail'], 'kiosk Open Guide: no open_site');
+  assert.deepEqual(names({ open: true, profile: 'kiosk' }), ['highlight', 'ask', 'done', 'fail']);
+  assert.deepEqual(names({ profile: 'desktop' }), ['highlight', 'ask', 'done', 'fail'], 'desktop Guide outside Open: no open_site');
+  const p = systemPrompt({ mode: 'guide', open: true, profile: 'desktop' });
+  assert.match(p, /call open_site with its address/);
+  assert.match(p, /Mode: GUIDE/);
+  assert.doesNotMatch(p, /navigate to a link number/, 'Guide has no navigate tool');
+  assert.doesNotMatch(p, /Buying, paying, sending/, 'Guide never acts, so no Open acting lines');
+  // kiosk Guide (Open or not) and desktop Guide outside Open: the prompt is what it was
+  const kiosk = systemPrompt({ mode: 'guide' });
+  assert.equal(systemPrompt({ mode: 'guide', open: true }), kiosk);
+  assert.equal(systemPrompt({ mode: 'guide', open: true, profile: 'kiosk' }), kiosk);
+  assert.doesNotMatch(kiosk, /open_site/);
+  assert.doesNotMatch(systemPrompt({ mode: 'guide', profile: 'desktop' }), /open_site/);
+});
+
+test('desktop Open Guide: the policy lets open_site through as navigation; kiosk Guide still refuses it', () => {
+  const page = snap({ url: 'about:blank' });
+  const act = { kind: 'open_site', url: 'https://en.wikipedia.org/', label: 'en.wikipedia.org' };
+  const guideSettings = settingsFor({ mode: 'guide', profile: 'desktop' });
+  const a = assess(act, page, domCtx({ mode: 'guide', settings: guideSettings, profile: 'desktop' }));
+  assert.equal(a.level, 'auto');
+  assert.equal(a.category, 'navigation');
+  assert.ok(a.permit, 'an act-window permit, as in Do');
+  // Do in settings, Guide run: the same
+  assert.equal(assess(act, page, domCtx({ mode: 'guide', profile: 'desktop' })).level, 'auto');
+  // kiosk (Open or not), desktop outside Open: refused as before
+  assert.equal(assess(act, page, domCtx({ mode: 'guide', settings: settingsFor({ mode: 'guide' }) })).reason, 'guide_mode');
+  assert.equal(assess(act, page, domCtx({ mode: 'guide', profile: 'kiosk' })).reason, 'guide_mode');
+  assert.equal(assess(act, page, domCtx({ mode: 'guide', profile: 'desktop', open: false })).reason, 'guide_mode');
+  // still checked: a private address is not a public site, a tainted run stays on its origin
+  assert.equal(assess({ ...act, url: 'http://192.168.1.10/' }, page, domCtx({ mode: 'guide', profile: 'desktop' })).level, 'block');
+  assert.equal(assess(act, page, domCtx({ mode: 'guide', profile: 'desktop', tainted: true, pinnedOrigin: MOCK })).reason, 'tainted');
+  // Guide still never taps or types, desktop Open or not
+  const typed = assess({ kind: 'click', i: 1 }, snap({ els: [button('Buy now')] }), domCtx({ mode: 'guide', profile: 'desktop' }));
+  assert.equal(typed.level, 'block');
+  assert.equal(typed.reason, 'guide_mode');
+});
+
+test('desktop Open Guide run: from the blank start page it opens the site in the act window, then guides', async () => {
+  const h = shopHarness({ profile: 'desktop', mode: 'guide', pages: [HANDS_START_PAGE, 'https://en.wikipedia.org/wiki/Main_Page'],
+    calls: [callOf('open_site', { site: 'en.wikipedia.org', say: 'Opening Wikipedia' }),
+      callOf('click', { i: 1, say: 'Tapping' }),
+      callOf('done', { say: 'The featured article is shown', answer: 'Today\'s featured article is X.' })] });
+  h.m.start(null, { goal: "Go to en.wikipedia.org and tell me the title of today's featured article", mode: 'guide', origin: { by: 'typed', surface: 'hub' } });
+  await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+  assert.ok(h.types().includes('done'), String([...h.events.sent].reverse().find((e) => e.type === 'failed')?.code));
+  assert.equal(h.rec.opened[0].guideNav, true, 'the browser opener is told this Guide run may navigate');
+  assert.deepEqual(h.rec.acts.map((a) => a.action.kind), ['open_site'], 'only the navigation; the click is not offered in Guide');
+  assert.equal(h.rec.acts[0].action.url, 'https://en.wikipedia.org/');
+  assert.ok(h.rec.acts[0].permit, 'inside an act window with the policy permit');
+});
+
+test('kiosk Guide run (Open or not) and desktop Guide outside Open: still no way to open a site', async () => {
+  for (const o of [{ profile: 'kiosk' }, { profile: 'kiosk', presetId: 'browser' }, { profile: 'desktop', presetId: 'browser' }]) {
+    const h = shopHarness({ ...o, mode: 'guide', pages: [`${MOCK}/odoo`],
+      calls: [callOf('open_site', { site: 'en.wikipedia.org', say: 'Opening' }), callOf('fail', { say: 'cannot' })] });
+    h.m.start(null, { goal: 'open wikipedia', mode: 'guide', origin: { by: 'touch' } });
+    await until(() => h.types().some((t) => t === 'done' || t === 'failed' || t === 'stopped'));
+    assert.deepEqual(h.rec.acts, [], JSON.stringify(o));
+    assert.ok(!h.rec.opened[0].guideNav, JSON.stringify(o));
+  }
 });
