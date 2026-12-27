@@ -39,13 +39,16 @@ jobs:
               https://github.com/letsgomaslow/maslow-os-pkgs.git /tmp/fixtures/maslow-os-pkgs
             git clone --depth 1 --branch maslow \
               https://github.com/letsgomaslow/maslow-os-iso.git /tmp/fixtures/maslow-os-iso
+      # CircleCI runs steps on a pseudo-terminal; GitHub Actions does not. Run
+      # in a new session with no controlling terminal so scripts that wait on
+      # /dev/tty (omarchy-show-result) behave as they do on GitHub.
       - run:
           name: Run source tests with Linux Bash 5
           command: |
             OMARCHY_PKGS_PATH=/tmp/fixtures/maslow-os-pkgs \
             OMARCHY_ISO_PATH=/tmp/fixtures/maslow-os-iso \
             PATH="/home/circleci/project/bin:$PATH" \
-              ./test/all
+              setsid --wait ./test/all </dev/null
 
   hands:
     docker:
