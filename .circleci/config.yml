@@ -28,8 +28,9 @@ jobs:
           name: Install test tools
           command: |
             sudo apt-get update
+            # gawk: cimg defaults awk to mawk; GitHub's runner image and Arch use gawk.
             sudo apt-get install --yes \
-              bc desktop-file-utils file fonts-jetbrains-mono imagemagick jq \
+              gawk bc desktop-file-utils file fonts-jetbrains-mono imagemagick jq \
               libxkbcommon-tools lua5.4 moreutils openssh-client procps python3 \
               ripgrep rsync util-linux
       - run:
