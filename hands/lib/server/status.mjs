@@ -51,6 +51,9 @@ export function createStatus({ path, version = '0.1.0', fs = nodeFs, pid = proce
     settingsWave: SETTINGS_WAVE,
     // voice-wire review2 N2: this engine reads `speech.live`; Hub writes that block only when it says so
     speechLive: true,
+    // connections v1 (C3): this engine reads mcpServers' source/connectId/audience owner and
+    // knowledge.mcpShare; Hub writes them only when it says so
+    connectKeys: true,
     // onboarding 2026-12-27: this engine reads `provider.login` ("computer": the owner's own Claude Code
     // login, router.mjs ownerLogin); Hub writes it only when it says so
     claudeLogin: true,

@@ -7,21 +7,33 @@
 // - run_command and launch_app ask, by touch (a command could carry what was read anywhere);
 // - every MCP call that is not a Connect read asks, by touch (its arguments go to that server);
 // - in the browser, a step that leaves the page's origin (open_site, a link to another origin)
-//   asks by touch, and so does input on a page whose origin is not the one the run was on when
-//   it read the account;
-// - on the desktop route, typing and dragging into an app ask by touch.
+//   asks by touch, and so does input on any page until the owner has allowed input there: the
+//   page the run was on when it read may be the prompt-injected one that asked for the read, so
+//   no origin is trusted for being there (review 2026-12-27). An Allow on the "Type here" card
+//   pins that origin (`accountPage`, runs.mjs act) and later input on it is free;
+// - on the desktop route, typing, dragging, clicking and any key but plain navigation (Tab,
+//   arrows, Page Up/Down, Home, End, Escape) ask by touch: a key at a time spells text too.
 //
 // Each such card is touch only: never a spoken yes, never Open mode's no-card shortcut
 // (`noOpenSkip`), and its text is code's own. A refused step stays refused.
 
 import { safeText } from '../log.mjs';
 import { CATEGORIES } from '../protocol.mjs';
+import { normalizeCombo } from '../access/effects.mjs';
 
 export const ACCOUNT_REASON = 'account_taint';
 /** Browser steps that send input or load a page. */
 const BROWSER_INPUT = new Set(['click', 'type', 'key', 'navigate', 'open_site', 'click_at', 'type_text', 'press', 'drag']);
-/** Desktop-route steps that could put read data into another app. */
-const DESKTOP_INPUT = new Set(['type_text', 'drag']);
+/** Desktop-route steps that could put read data into another app (press: see desktopPress). */
+const DESKTOP_INPUT = new Set(['type_text', 'drag', 'click', 'click_at']);
+/** Keys that only move around: free on the desktop route after a read (alone or with shift). */
+const NAV_KEYS = new Set(['tab', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'pageup', 'pagedown', 'home', 'end', 'escape']);
+
+/** Does a desktop `press` need the card? Anything but a navigation key (letters, Enter, ctrl+v …). */
+function desktopPress(action) {
+  const c = normalizeCombo(action.combo ?? action.key);
+  return !c || !NAV_KEYS.has(c.key) || c.mods.some((m) => m !== 'shift');
+}
 
 const originOf = (u) => {
   try {
@@ -75,20 +87,25 @@ export function accountGate(action, a, ctx = {}) {
     const r = typeof ctx.toolRisk === 'function' ? ctx.toolRisk(action.name) : null;
     if (r?.mcp && !(r.source === 'connect' && r.category === 'dataRead')) card = accountCard('mcp', { label: r.label, text: r.tool });
   } else if (ctx.route === 'desktop') {
-    if (DESKTOP_INPUT.has(kind)) card = accountCard('type', { text: '' });
+    if (DESKTOP_INPUT.has(kind) || (kind === 'press' && desktopPress(action))) card = accountCard('type', { text: '' });
   } else if (BROWSER_INPUT.has(kind)) {
     const page = ctx.snapshot?.origin ?? null;
     const to = destination(action, ctx.snapshot);
     if (to !== undefined && (to === null || to !== page)) card = accountCard('site', { text: to ?? '' });
-    else if (!page || page !== (ctx.accountOrigin ?? null)) card = accountCard('type', { text: page ?? '' });
+    else if (!page || page !== (ctx.accountOrigin ?? null)) {
+      card = accountCard('type', { text: page ?? '' });
+      // an Allow on this card pins the page for later input (runs.mjs act)
+      if (page && page !== 'null') card.page = page;
+    }
   }
   if (!card) return a;
   const category = CATEGORIES.includes(a.category) ? a.category : 'standardInput';
   return {
     ...a, level: 'confirm', category, reason: a.level === 'confirm' ? a.reason : ACCOUNT_REASON, accountTaint: true,
-    confirmBy: 'touch_only', openVoice: false, noOpenSkip: true,
+    confirmBy: 'touch_only', openVoice: false, noOpenSkip: true, ...(card.page ? { accountPage: card.page } : {}),
     // the permit is the built-in one: asking first never lets a step write more than it could
-    card: a.level === 'confirm' && a.card ? { title: card.title, detail: safeText([card.detail, a.card.detail].filter(Boolean).join(' · '), 120) } : card,
+    card: a.level === 'confirm' && a.card ? { title: card.title, detail: safeText([card.detail, a.card.detail].filter(Boolean).join(' · '), 120) }
+      : { title: card.title, detail: card.detail },
   };
 }
 
@@ -100,3 +117,11 @@ export function keepAccountGate(a) {
   if (!a?.accountTaint || a.level !== 'confirm') return a;
   return { ...a, confirmBy: 'touch_only', openVoice: false, noOpenSkip: true };
 }
+
+/**
+ * Was this step raised to a card by the account gate alone? True only when the built-in assessment
+ * was auto and no business rule matched it. run_command and launch_app (agent/loop.mjs host) ask
+ * only then: a command that was refused before an account read (a rule, a preset) stays refused,
+ * never one tap away.
+ */
+export const accountOnly = (a) => a?.accountTaint === true && a.level === 'confirm' && a.reason === ACCOUNT_REASON && !a.rule && !a.ruleFile;

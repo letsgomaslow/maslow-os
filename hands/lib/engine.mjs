@@ -1555,9 +1555,11 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
         // this socket path) or from the patched Voice daemon (the kiosk orb). Hub, the CLI, MCP, the
         // overlay and anything else that claims voice is refused.
         if (req.origin?.by === 'voice') await requirePeer(conn, 'voice', 'voice starts come from push-to-talk or Voice');
-        // connections v1 (H6): only a start whose socket peer is Hub's helper (or the overlay, which
-        // runs checks itself) may get the owner's Maslow Connect servers; the request cannot say so
-        return runs.start(conn, req, { fromHub: conn !== runs.uiConn && req.origin?.by === 'typed' && await isPeer(conn, 'hub') });
+        // connections v1 (H6): only a start from Hub's own shell (or the overlay, which runs checks
+        // itself) may get the owner's Maslow Connect servers. Two walls: the socket peer is Hub's
+        // helper, and the helper said `owner` (hands.py start sends it only when hub_caller(): its
+        // parent is Hub's Quickshell, not an agent that ran maslow-hubctl itself)
+        return runs.start(conn, req, { fromHub: conn !== runs.uiConn && req.origin?.by === 'typed' && req.owner === true && await isPeer(conn, 'hub') });
       // wave 3 §1.6: add an instruction to the running task (runs checks who)
       case 'steer': return runs.steer(conn, req);
       case 'answer': return runs.answer(conn, req);

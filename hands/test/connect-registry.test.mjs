@@ -12,7 +12,7 @@ import { specEnv } from '../lib/mcpc/stdio.mjs';
 import { connectServer } from '../lib/mcpc/client.mjs';
 import { validate as validateSettings } from '../lib/settings.mjs';
 import {
-  connectReadTool, connectState, composioStatus, parseConnectList, mergedConnections, launcherArgv, connectServerId,
+  connectReadTool, connectState, composioStatus, parseConnectList, mergedConnections, launcherArgv, connectServerId, NEEDS_TIER, ID_TOO_LONG,
   isConnectName, CONNECT_BIN, LAUNCHER_VERIFIED, NEEDS_LAUNCHER, trustedBinary,
 } from '../lib/connect/connect.mjs';
 
@@ -211,6 +211,14 @@ test('one list: Connect\'s servers first, Hands\' connectors.json merged in once
   assert.ok(k.rows.filter((r) => r.from === 'connect').every((r) => r.usable === false && r.why === 'desktop only'));
   assert.equal(connectServerId('gdrive'), 'cx-gdrive');
   assert.equal(connectServerId('x'.repeat(22)), null, 'too long for a Hands id');
+  // review 2026-12-27: a launcher that works is not enough; the owner's brain must be able to hold
+  // account data (the default plan brain has no data tier), and the id must fit a Hands id
+  const long = parseConnectList({ schemaVersion: 1, servers: [{ id: 'google-calendar-workspace', name: 'Calendar' }, { id: 'gdrive', name: 'Drive' }] });
+  assert.equal(long.length, 2, 'Connect lists ids up to 40 characters');
+  const plan = mergedConnections({ connect: long, profile: 'desktop', state: { ok: true } });
+  assert.deepEqual(plan.rows.map((r) => [r.id, r.usable, r.why]), [['google-calendar-workspace', false, ID_TOO_LONG], ['gdrive', false, NEEDS_TIER]]);
+  const paid = mergedConnections({ connect: long, profile: 'desktop', state: { ok: true }, tierOk: true });
+  assert.deepEqual(paid.rows.map((r) => [r.id, r.usable, r.why]), [['google-calendar-workspace', false, ID_TOO_LONG], ['gdrive', true, null]]);
 });
 
 test('stub launcher end to end: a real stdio child speaks MCP; only the read tool is offered and called', async (t) => {

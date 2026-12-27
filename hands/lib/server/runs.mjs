@@ -432,9 +432,14 @@ export class RunManager {
       by = 'voice';
     } else if (req.by === 'typed') {
       await this.#requirePeer(conn, 'hub');
+      // connections v1 (H6): a run with the owner's accounts takes Hub's instructions only from
+      // Hub's own shell (hands.py steer sends `owner` only then), never from an agent running the helper
+      if (run.ownerAccounts === true && req.owner !== true) throw new HandsError('NOT_ALLOWED', 'this task uses your accounts: steer it from Hub or the overlay');
       by = 'typed';
     } else {
       await this.#requirePeer(conn, 'cli');
+      // H6: the CLI is any program on this machine (another agent too): never into an accounts run
+      if (run.ownerAccounts === true) throw new HandsError('NOT_ALLOWED', 'this task uses your accounts: steer it from Hub or the overlay');
       by = 'cli';
     }
     if (run.finished || this.run !== run) throw new HandsError('NO_RUN', 'no such run');
@@ -1339,6 +1344,10 @@ export class RunManager {
     let act;
     if (run.mode === 'do') {
       act = async (action, { snapshot, assessment, label }) => {
+        // connections v1 (connect/taint.mjs): the owner tapped Allow on "Type here after reading your
+        // accounts?" for this page; later input on the same origin needs no card. A step reaches act
+        // with that card only after a touch (touch only, no Open shortcut).
+        if (run.accountRead && assessment?.accountTaint === true && typeof assessment.accountPage === 'string') run.accountOrigin = assessment.accountPage;
         if (action.kind === 'highlight') {
           showTarget(action, snapshot, 'working');
           return { ok: true };
@@ -1355,7 +1364,6 @@ export class RunManager {
             // whatever comes back is account data: the rest of the run is gated (connect/taint.mjs)
             run.accountRead = true;
             run.connectUsed = true;
-            if (run.accountOrigin === null && b.route !== 'desktop') run.accountOrigin = lastSnap?.origin ?? null;
           }
           const r = await run.mcp.call(action.name, action.args ?? {}, { signal: run.ac.signal });
           this.#auditStep(run, action, assessment, null);
@@ -1620,7 +1628,9 @@ export class RunManager {
       wait: b.waitFor ? (w) => b.waitFor(w) : undefined,
       // final judge F6: a run that has read ERP data counts as on the ERP for the split brain, so a
       // free step brain never gets that history (not only because a tainted run cannot leave the ERP).
-      erpPage: (snap) => (run.tainted ? true : b.route === 'desktop' ? undefined : b.riskInfo(snap).appRules?.erp === true),
+      // Connections v1 (H3): so does a run that read the owner's accounts (only a paid or local step
+      // brain, stepErpOk, may take its turns)
+      erpPage: (snap) => (run.tainted || run.accountRead ? true : b.route === 'desktop' ? undefined : b.riskInfo(snap).appRules?.erp === true),
       // final judge F2: the free Groq plan waits for its per-minute limit; the bar says so
       providerWait: () => {
         if (this.run === run && !run.finished) this.#setUi({ step: { n: run.step ?? 0, say: GROQ_WAIT_SAY } });
@@ -1974,6 +1984,9 @@ export class RunManager {
     if (!q || q.id !== req.question) throw new HandsError('NO_PENDING_PROMPT', 'no such question');
     if (req.option !== undefined && !q.options.some((o) => o.id === req.option)) throw new HandsError('INVALID_REQUEST', 'no such option');
     const by = conn && conn === this.uiConn ? 'touch' : ['voice', 'mcp', 'cli'].includes(req.by) ? req.by : 'cli';
+    // connections v1 (H6): in a run with the owner's accounts only the person answers (the overlay,
+    // or Voice, which answer() peer-checks); `hands mcp` and the CLI could be another agent
+    if (run.ownerAccounts === true && by !== 'touch' && by !== 'voice') throw new HandsError('NOT_ALLOWED', 'this task uses your accounts: answer on the screen');
     const answer = req.option !== undefined ? { option: req.option } : { text: safeText(req.text, 200) };
     this.#resolveQuestion(run, answer, by);
     return { id: q.id, by };

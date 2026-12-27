@@ -43,6 +43,10 @@ export const CONNECT_NAME_PREFIX = 'm_cx_';
 export const CONNECT_LIST_TIMEOUT_MS = 10_000;
 export const CONNECT_LIST_MAX = 64;
 export const NEEDS_LAUNCHER = 'needs maslow-connect servers run launcher';
+/** Why a Connect row cannot be used while the owner's brain may not hold account data (H3). */
+export const NEEDS_TIER = 'needs a paid or local brain (your plan brain cannot read accounts)';
+/** Why a Connect row whose id is longer than Hands' ids allow cannot be added. */
+export const ID_TOO_LONG = 'its id is too long for Hands (21 characters at most)';
 
 /** Is a settings id one of the reserved Connect ids? */
 export const isConnectId = (id) => typeof id === 'string' && (id === 'cx' || id.startsWith(CONNECT_ID_PREFIX));
@@ -183,20 +187,25 @@ export function readConnectList({ execFile = nodeExecFile, fs = nodeFs, path = C
  * The one list Hub and `hands connections` show: Connect's servers first, then Hands' own
  * connectors.json entries (Canva, Miro) that Connect does not list (the compatibility read),
  * each with what Hands does with it. Kiosk profile: Connect rows are listed but never usable.
+ * A Connect row is not usable either while the owner's brain may not hold account data (`tierOk`
+ * false: the desktop default, the owner's Claude Code plan, has no data tier; risk/policy refuses
+ * every Connect call with ACCOUNT_TIER), or when its id does not fit a Hands id (`cx-<id>`).
  * @param {{connect:ReturnType<typeof parseConnectList>, catalog?:Record<string, {label:string}>|null,
- *          servers?:object[], profile?:string, state?:{ok:boolean, code?:string, why?:string}}} o
+ *          servers?:object[], profile?:string, state?:{ok:boolean, code?:string, why?:string}, tierOk?:boolean}} o
  */
-export function mergedConnections({ connect, catalog = null, servers = [], profile = 'kiosk', state = { ok: false, code: 'CONNECT_UNAVAILABLE' } }) {
+export function mergedConnections({ connect, catalog = null, servers = [], profile = 'kiosk', state = { ok: false, code: 'CONNECT_UNAVAILABLE' }, tierOk = false }) {
   const list = Array.isArray(servers) ? servers : [];
   const byConnect = new Map(list.filter((s) => s?.source === 'connect').map((s) => [s.connectId, s]));
   const byCatalog = new Map(list.filter((s) => s?.catalog).map((s) => [s.catalog, s]));
   const rows = [];
   const hands = (s) => (s ? { id: s.id, enabled: s.enabled === true, tools: Object.keys(s.tools ?? {}).length } : null);
-  const why = (r) => (profile !== 'desktop' ? 'desktop only' : state.ok ? null : state.why ?? NEEDS_LAUNCHER);
+  const why = (c) => (profile !== 'desktop' ? 'desktop only' : !state.ok ? state.why ?? NEEDS_LAUNCHER
+    : !connectServerId(c.id) ? ID_TOO_LONG : tierOk !== true ? NEEDS_TIER : null);
   for (const c of Array.isArray(connect) ? connect : []) {
+    const w = why(c);
     rows.push({
       id: c.id, name: c.name, from: 'connect', kind: c.kind, composio: c.composio === true,
-      hands: hands(byConnect.get(c.id)), usable: profile === 'desktop' && state.ok === true, why: why(c),
+      hands: hands(byConnect.get(c.id)), usable: w === null, why: w,
     });
   }
   const listed = new Set(rows.map((r) => r.id));

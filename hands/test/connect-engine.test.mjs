@@ -1,5 +1,6 @@
-// Connections v1, engine side (critique H6): only a start whose socket peer is Hub's helper gets
-// the owner's Maslow Connect servers; the CLI, `hands mcp` and anything that only claims Hub do not.
+// Connections v1, engine side (critique H6): only a start whose socket peer is Hub's helper, and
+// that the helper marked `owner` (Hub's own shell ran it), gets the owner's Maslow Connect servers;
+// the CLI, `hands mcp`, an agent running the helper itself and anything that only claims Hub do not.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -50,15 +51,18 @@ test('engine: a typed start from Hub\'s helper gets the accounts; the CLI, hands
   const t = setup();
   await t.engine.start();
   try {
-    const once = async (role, origin) => {
+    const once = async (role, origin, owner = true) => {
       t.peer.value = role ? { role } : null;
       const n = t.rec.activity.length;
-      const r = await request({ op: 'start', goal: 'list files', mode: 'do', target: 'demo', origin }, { path: t.path });
+      const r = await request({ op: 'start', goal: 'list files', mode: 'do', target: 'demo', origin, ...(owner ? { owner: true } : {}) }, { path: t.path });
       assert.equal(r.ok, true, JSON.stringify(r));
       for (let k = 0; k < 500 && t.rec.activity.length === n; k++) await sleep(10);
       return t.rec.owners.at(-1);
     };
     assert.equal(await once('hub', { by: 'typed', surface: 'hub' }), true, 'Hub');
+    // review 2026-12-27: an agent that runs maslow-hubctl itself is Hub's helper too, but the helper
+    // does not say owner then (hands.py hub_caller)
+    assert.equal(await once('hub', { by: 'typed', surface: 'hub' }, false), false, 'Hub\'s helper not run by Hub\'s shell');
     assert.equal(await once('cli', { by: 'typed', surface: 'cli' }), false, 'the Hands CLI typing a goal');
     assert.equal(await once('cli', { by: 'typed', surface: 'hub' }), false, 'the CLI claiming the hub surface');
     assert.equal(await once('hub', { by: 'cli' }), false, 'Hub\'s peer, but not a typed goal');

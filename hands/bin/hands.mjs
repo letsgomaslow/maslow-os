@@ -159,15 +159,18 @@ export async function run(args, { env = process.env } = {}) {
     case 'connections': {
       // connections v1 (lib/connect/connect.mjs): read only; Connect's list through its trusted binary
       const { readConnectList, mergedConnections, connectState } = await import('../lib/connect/connect.mjs');
-      const { load } = await import('../lib/settings.mjs');
+      const { load, providerFor } = await import('../lib/settings.mjs');
       const { loadCatalog } = await import('../lib/mcpc/catalog.mjs');
+      const { erpTierOk } = await import('../lib/risk/floor.mjs');
       const s = load({ env });
       let catalog = null;
       try {
         catalog = loadCatalog();
       } catch { /* no catalog: Connect's rows only */ }
       const servers = Array.isArray(s.settings?.mcpServers) ? s.settings.mcpServers : [];
-      print(mergedConnections({ connect: await readConnectList(), catalog, servers, profile: s.settings?.profile, state: connectState() }));
+      // the owner's brain decides whether Connect tools are offered at all (risk/policy ACCOUNT_TIER)
+      const tierOk = erpTierOk(providerFor(s.settings, 'owner')?.dataTier);
+      print(mergedConnections({ connect: await readConnectList(), catalog, servers, profile: s.settings?.profile, state: connectState(), tierOk }));
       return 0;
     }
     case 'probe': {

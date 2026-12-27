@@ -28,6 +28,7 @@ import { createWaitBudget, WAITED_TOO_LONG } from './reach-tools.mjs';
 import { renderSteer } from './steer.mjs';
 import { COMMAND_OUTPUT_MAX } from '../desktop/commands.mjs';
 import { redactCommand } from '../access/audit.mjs';
+import { accountOnly } from '../connect/taint.mjs';
 
 /** Observations kept in history (the newest in full, older ones compacted). */
 export const HISTORY_OBSERVATIONS = 6;
@@ -449,7 +450,8 @@ export async function runLoop({ goal, mode, deps }) {
   /**
    * run_command / launch_app (2026-12-26): judged like a read, so anything but auto is a refusal
    * (a kiosk, Guide, sudo or a secret path; a business rule that raised it). No act window, no card,
-   * except after an account read (connections v1): then a touch-only card, and a Cancel refuses.
+   * except after an account read (connections v1): then a command that was auto gets a touch-only
+   * card, and a Cancel refuses.
    * The step event names the command (40 chars); its output goes to the brain only, fenced as data.
    */
   async function host(action, snapshot) {
@@ -457,9 +459,9 @@ export async function runLoop({ goal, mode, deps }) {
     stepInfo = { snapshot, assessment: a, label: null };
     const label = action.kind === 'run_command' ? safeText(redactCommand(action.command), 40) : safeText(action.app, 40);
     emit({ type: 'step', n: steps, phase: 'act', say: action.say, action: { kind: action.kind, label }, risk: a.level });
-    // connections v1 (connect/taint.mjs): after an account read the command asks, by touch only;
-    // a Cancel or a timeout is a refusal like any other
-    if (a.level === 'confirm' && a.accountTaint === true && mode !== 'dry_run' && d.confirm) {
+    // connections v1 (connect/taint.mjs): after an account read a command that was auto asks, by
+    // touch only; a Cancel or a timeout is a refusal like any other. One a rule raised stays refused.
+    if (accountOnly(a) && mode !== 'dry_run' && d.confirm) {
       const allowed = await d.confirm(a, action);
       checkStop();
       if (!allowed) return { ok: false, error: 'the person did not allow it' };
