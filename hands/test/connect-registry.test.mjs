@@ -174,7 +174,8 @@ test('connectState: missing → unavailable; not root-owned → untrusted; unver
   assert.equal(connectState({ fs: writable, verified: true }).code, 'CONNECT_UNTRUSTED');
   const c = composioStatus(connectState({ fs: rootFs }));
   assert.deepEqual(c, { enabled: false, state: 'needs-launcher', why: 'needs maslow-connect servers run launcher' });
-  assert.equal(composioStatus({ ok: false, code: 'CONNECT_UNAVAILABLE', why: 'x' }).state, 'unavailable');
+  assert.deepEqual(composioStatus({ ok: false, code: 'CONNECT_UNAVAILABLE', why: 'Maslow Connect is not installed' }),
+    { enabled: false, state: 'unavailable', why: 'Maslow Connect is not installed; then it needs maslow-connect servers run launcher' });
 });
 
 test('one list: Connect\'s servers first, Hands\' connectors.json merged in once, stale Hands entries shown', () => {
@@ -243,4 +244,11 @@ process.stdin.on('data', (c) => { buf += c; let i; while ((i = buf.indexOf('\\n'
   const r = await reg.call('m_cx_gdrive_GOOGLEDRIVE_LIST_FILES', {});
   assert.match(r.text, /bus=unix:path=\/run\/user\/4242\/bus tool=GOOGLEDRIVE_LIST_FILES/);
   await assert.rejects(reg.call('m_cx_gdrive_GMAIL_SEND_EMAIL', {}), { code: 'MCP_UNKNOWN_TOOL' });
+});
+
+test('hands connections: the CLI takes only --json', async () => {
+  const { parseArgs } = await import('../bin/hands.mjs');
+  assert.deepEqual(parseArgs(['connections']), { cmd: 'connections' });
+  assert.deepEqual(parseArgs(['connections', '--json']), { cmd: 'connections' });
+  assert.ok(parseArgs(['connections', 'add', 'x']).error);
 });

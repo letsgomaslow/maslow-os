@@ -85,7 +85,11 @@ export const SECRET_DIRS = Object.freeze(['.ssh', '.gnupg', '.password-store', '
   '.config/google-chrome-unstable', '.config/chromium', '.config/BraveSoftware', '.config/microsoft-edge',
   '.config/microsoft-edge-dev', '.config/vivaldi', '.config/opera', '.local/state/kiosk', '.local/state/maslow-hub',
   '.local/state/maslow-hands-eval', '.local/state/maslow-voice', '.azure', '.config/gcloud', '.config/rclone', '.pki',
-  '.local/share/pki', '.hermes', '.gemini', '.config/opencode', '.pi', '.claude-server-commander']);
+  '.local/share/pki', '.hermes', '.gemini', '.config/opencode', '.pi', '.claude-server-commander',
+  // connections v1 (critique H7): the state of Maslow Connect and Composio, and the agent configs
+  // Connect may write a relay address or key into (the VS Code MCP list, LM Studio, Grok)
+  '.config/maslow-connect', '.local/share/maslow-connect', '.local/state/maslow-connect', '.cache/maslow-connect',
+  '.composio', '.config/composio', '.config/Code/User', '.lmstudio', '.grok']);
 /**
  * Secret files under $HOME, replaced by /dev/null inside the sandbox (which cannot even be opened
  * there: a device node on a mount made in a user namespace never opens). Shell and REPL histories

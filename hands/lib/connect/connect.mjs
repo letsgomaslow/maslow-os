@@ -91,7 +91,8 @@ export function connectState({ fs = nodeFs, path = CONNECT_BIN, verified = LAUNC
  */
 export function composioStatus(state) {
   if (state?.ok) return { enabled: true, state: 'ready' };
-  return { enabled: false, state: state?.code === 'CONNECT_LAUNCHER_NEEDED' ? 'needs-launcher' : 'unavailable', why: state?.why ?? NEEDS_LAUNCHER };
+  if (state?.code === 'CONNECT_LAUNCHER_NEEDED') return { enabled: false, state: 'needs-launcher', why: NEEDS_LAUNCHER };
+  return { enabled: false, state: 'unavailable', why: `${state?.why ?? 'Maslow Connect is not ready'}; then it ${NEEDS_LAUNCHER}` };
 }
 
 // ---------------------------------------------------------------- read-only tools (v1)

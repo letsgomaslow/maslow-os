@@ -10,6 +10,8 @@
 //   hands stop [RUN]                    stop the active run (or RUN)
 //   hands watch                         print run events as JSON lines
 //   hands mcp                           stdio MCP server for outside clients
+//   hands connections [--json]          the one list of outside servers (Maslow Connect's, then
+//                                       Hands' own Canva and Miro) as JSON; no engine needed
 //   hands probe [args]                  read-only Chrome probe (bin/hands-probe.mjs)
 //   hands answer RUN CONFIRM allow|cancel   dev only (HANDS_DEV=1 engine, dry_run settings)
 //
@@ -22,7 +24,7 @@ import { socketPath } from '../lib/paths.mjs';
 import { request, stream } from '../lib/server/socket.mjs';
 
 const USAGE = `usage: hands serve | status | start "<goal>" [--mode guide|do|dry_run] [--watch] [--typed]
-             | steer "<text>" [RUN] | stop [RUN] | watch | mcp | probe [args]`;
+             | steer "<text>" [RUN] | stop [RUN] | watch | mcp | connections | probe [args]`;
 const DEV_USAGE = '       hands answer RUN CONFIRM allow|cancel   (HANDS_DEV=1, dry_run only)';
 const END_TYPES = new Set(['done', 'failed', 'stopped']);
 
@@ -41,6 +43,8 @@ export function parseArgs(argv, { dev = false } = {}) {
     case 'watch':
     case 'mcp':
       return rest.length ? { error: `${cmd} takes no arguments` } : { cmd };
+    case 'connections':
+      return rest.length && !(rest.length === 1 && rest[0] === '--json') ? { error: 'connections takes only --json' } : { cmd };
     case 'probe':
       return { cmd, rest };
     case 'start': {
@@ -151,6 +155,20 @@ export async function run(args, { env = process.env } = {}) {
       const { main } = await import('../lib/mcp.mjs');
       main({ env });
       return new Promise(() => {});
+    }
+    case 'connections': {
+      // connections v1 (lib/connect/connect.mjs): read only; Connect's list through its trusted binary
+      const { readConnectList, mergedConnections, connectState } = await import('../lib/connect/connect.mjs');
+      const { load } = await import('../lib/settings.mjs');
+      const { loadCatalog } = await import('../lib/mcpc/catalog.mjs');
+      const s = load({ env });
+      let catalog = null;
+      try {
+        catalog = loadCatalog();
+      } catch { /* no catalog: Connect's rows only */ }
+      const servers = Array.isArray(s.settings?.mcpServers) ? s.settings.mcpServers : [];
+      print(mergedConnections({ connect: await readConnectList(), catalog, servers, profile: s.settings?.profile, state: connectState() }));
+      return 0;
     }
     case 'probe': {
       const script = fileURLToPath(new URL('./hands-probe.mjs', import.meta.url));
