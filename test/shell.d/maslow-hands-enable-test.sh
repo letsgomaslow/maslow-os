@@ -1,7 +1,8 @@
 #!/bin/bash
 # First run (and the migration for existing installs) turns Maslow Hands on
 # through Hub's own setup when maslow-hands is installed and Hub supports
-# Hands, and retries on until Hands is enabled.
+# Hands and no Hands settings exist yet. A user who turned Hands off stays
+# off; only a first run's own unfinished `on` is retried.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/base-test.sh"
 
@@ -30,15 +31,27 @@ if [[ $* == "--json hands status" ]]; then
     printf '{"ok":false,"error":{"code":"USAGE","message":"invalid choice: hands"}}\n'
     exit 2
   fi
-  enabled=false
+  enabled=false revision=0 engaged=false
   [[ -e $HOME/.local/state/maslow-hands/enabled ]] && enabled=true
-  printf '{"ok":true,"data":{"settings":{"enabled":%s}}}\n' "$enabled"
+  if [[ -e $HOME/.local/state/maslow-hands/settings.json ]]; then
+    revision=$(jq '.revision // 0' "$HOME/.local/state/maslow-hands/settings.json")
+    engaged=$(jq '.killSwitch.engaged == true' "$HOME/.local/state/maslow-hands/settings.json")
+  fi
+  printf '{"ok":true,"data":{"settings":{"enabled":%s,"revision":%s,"killSwitch":{"engaged":%s}}}}\n' \
+    "$enabled" "$revision" "$engaged"
   exit 0
 fi
 if [[ " $* " == *" $HANDS_TEST_FAIL "* ]]; then
   printf '{"ok":false,"error":{"code":"KIT_PRESENT","message":"Remove the old test install first."}}\n'
   exit 1
 fi
+# setup writes first settings (revision 1) where there are none; on writes the flag
+state=$HOME/.local/state/maslow-hands
+if [[ $* == "--json hands setup" && ! -e $state/settings.json ]]; then
+  mkdir -p "$state"
+  printf '{"revision":1}\n' > "$state/settings.json"
+fi
+[[ $* == "--json hands on" ]] && : > "$state/enabled"
 printf '{"ok":true}\n'
 MOCK
 chmod +x "$work/bin/"*
@@ -54,6 +67,9 @@ mkdir -p "$work/home"
 run_enable "maslow-hands maslow-hub" "maslow-hubctl" || fail "enable succeeds with Hands and Hub"
 [[ $(cat "$work/calls") == $'--json hands status\n--json hands setup\n--json hands on' ]] ||
   fail "enable checks Hub's Hands support, runs setup, then on" "$(cat "$work/calls")"
+[[ -e $work/home/.local/state/maslow-hands/enabled && ! -e $work/home/.local/state/maslow-hands/first-run-pending ]] ||
+  fail "a finished first run leaves Hands on and no pending marker"
+rm -rf "$work/home/.local/state/maslow-hands"
 pass "first run turns Hands on through Hub's setup and on"
 
 run_enable "maslow-hub" "maslow-hubctl" || fail "enable without maslow-hands is not a failure"
@@ -76,11 +92,35 @@ run_enable "maslow-hands" "maslow-hubctl" || fail "an enabled user is not a fail
 pass "a user whose Hands is already on is left as they are"
 
 rm -f "$work/home/.local/state/maslow-hands/enabled"
-run_enable "maslow-hands" "maslow-hubctl" || fail "settings without the enabled flag retry on"
-[[ $(cat "$work/calls") == $'--json hands status\n--json hands on' ]] ||
-  fail "settings without the enabled flag retry only on" "$(cat "$work/calls")"
+printf '{"revision":4}\n' > "$work/home/.local/state/maslow-hands/settings.json"
+run_enable "maslow-hands" "maslow-hubctl" || fail "a user who turned Hands off is not a failure"
+[[ $(cat "$work/calls") == "--json hands status" ]] ||
+  fail "a user who turned Hands off gets no setup or on" "$(cat "$work/calls")"
+[[ ! -e $work/home/.local/state/maslow-hands/enabled ]] || fail "Hands stays off"
 rm -rf "$work/home/.local/state/maslow-hands"
-pass "settings without the enabled flag retry on, not setup"
+pass "a user who turned Hands off stays off"
+
+if HANDS_TEST_FAIL=on run_enable "maslow-hands" "maslow-hubctl"; then
+  fail "a refused on is reported as a failure"
+fi
+[[ $(cat "$work/home/.local/state/maslow-hands/first-run-pending") == 1 ]] ||
+  fail "a first run whose on failed marks its own settings at their revision"
+run_enable "maslow-hands" "maslow-hubctl" || fail "the retry of a first run's on succeeds"
+[[ $(cat "$work/calls") == $'--json hands status\n--json hands on' ]] ||
+  fail "a first run's unfinished on is retried, not setup" "$(cat "$work/calls")"
+[[ -e $work/home/.local/state/maslow-hands/enabled && ! -e $work/home/.local/state/maslow-hands/first-run-pending ]] ||
+  fail "the retried on turns Hands on and clears the marker"
+rm -rf "$work/home/.local/state/maslow-hands"
+pass "a first run's unfinished on is retried, not setup"
+
+HANDS_TEST_FAIL=on run_enable "maslow-hands" "maslow-hubctl" || true
+printf '{"revision":2,"killSwitch":{"engaged":true}}\n' > "$work/home/.local/state/maslow-hands/settings.json"
+run_enable "maslow-hands" "maslow-hubctl" || fail "settings changed since first run is not a failure"
+[[ $(cat "$work/calls") == "--json hands status" ]] ||
+  fail "settings changed since first run get no on" "$(cat "$work/calls")"
+[[ ! -e $work/home/.local/state/maslow-hands/first-run-pending ]] || fail "a changed setting ends the retry"
+rm -rf "$work/home/.local/state/maslow-hands"
+pass "a change in Hub after an unfinished first run (Stop, Off) ends the retry"
 
 if HANDS_TEST_FAIL=setup run_enable "maslow-hands" "maslow-hubctl"; then
   fail "a refused setup is reported as a failure"
