@@ -92,7 +92,7 @@ function harness({ calls = [], s = settings(), preset = 'open', mcp = true, memo
   const provider = () => {
     const p = createScriptedProvider({ calls });
     const next = p.next.bind(p);
-    p.next = (i) => { rec.inputs.push(i); return next(i); };
+    p.next = (i) => { rec.inputs.push(i); rec.onTurn?.(rec.inputs.length); return next(i); };
     return p;
   };
   const m = new RunManager({
@@ -414,6 +414,18 @@ test('the owner\'s Claude Code plan is offered the Connect tools and its read re
   g.m.start(null, typed, { fromHub: true });
   await ended(g);
   assert.ok(!g.rec.inputs[0].tools.map((x) => x.name).includes(READ), 'a free brain gets no Connect tools');
+});
+
+// review 2026-12-27: the gates judge the brain the run started with, never live settings
+test('switching settings.provider mid-run from Groq free to the Claude Code plan gives the running Groq brain no account read', async () => {
+  const GROQ = { name: 'groq', model: 'qwen/qwen3.8-27b', dataTier: 'free' };
+  const h = harness({ s: settings({ provider: GROQ }), calls: [{ name: READ, args: { say: 'Reading' } }, { name: 'done', args: { say: 'ok' } }] });
+  // the owner switches Hands back to the desktop default in Hub while the first turn is out
+  h.rec.onTurn = (n) => { if (n === 1) h.st.settings = { ...h.st.settings, provider: PLAN }; };
+  h.m.start(null, typed, { fromHub: true });
+  await ended(h);
+  assert.deepEqual(h.rec.mcpCalls, [], 'the Connect read never reached the server');
+  for (const i of h.rec.inputs) assert.ok(!i.tools.map((x) => x.name).includes(READ), 'no turn offers the Connect tools');
 });
 
 test('the kiosk flag appearing mid-run refuses the next Connect call and stops every Connect server', async () => {

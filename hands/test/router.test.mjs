@@ -552,6 +552,8 @@ test('owner: an API brain runs as owner with no dir; a preset\'s public slot tak
   await s.router.start();
   const p = await s.router.providerForRun();
   assert.equal(p.name, 'openrouter');
+  // review 2026-12-27: the row it was made from rides on the provider, so a run keeps judging it
+  assert.deepEqual(p.row, { name: 'openrouter', model: 'openai/gpt-6.1-terra', dataTier: 'paid' });
   assert.equal(s.made[0].audience, 'owner');
   await p.close();
   assert.equal(s.opDirs().length, 0);
@@ -562,6 +564,7 @@ test('owner: an API brain runs as owner with no dir; a preset\'s public slot tak
   const pub = await o.router.providerForRun({ slot: 'public' });
   assert.equal(pub.name, 'openrouter', 'public slot: the backup, never the subscription');
   assert.equal(pub.fallback, undefined);
+  assert.deepEqual(pub.row, OWNER_SETTINGS.backupProvider, 'the public row it was made from');
   assert.equal(o.made[0].audience, 'public');
   await pub.close();
   assert.deepEqual(o.router.runSettings({ slot: 'public' }), OWNER_SETTINGS.backupProvider);

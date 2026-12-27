@@ -841,6 +841,9 @@ export class RunManager {
       // wave 3 §3.5: a split brain stays off unless the run is known not to start on the ERP
       provider = await this.d.router.providerForRun({ slot: run.audience, erpTarget: this.#startsOnErp(run) });
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
+      // review 2026-12-27: the row of the brain that started this run, kept for the whole run, so
+      // switching settings.provider mid-run never changes the tier the running brain is judged by
+      run.brainRow = provider?.row ?? this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(this.d.loadSettings().settings, run.audience) ?? null;
       this.#noteFallback(run, provider);
       await this.#wideSetup(run, provider);
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
@@ -898,9 +901,13 @@ export class RunManager {
     this.#statusUpdate();
   }
 
-  /** The settings row of the brain this run uses: the fallback's when it fell back, else the router's. */
+  /**
+   * The settings row of the brain this run uses: the one recorded when its provider was made (the
+   * fallback's when it fell back); live settings only before a provider exists.
+   */
   #brainRow(run, settings) {
-    return run.brainRow ?? this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(settings, run.audience);
+    if (run.brainRow !== undefined) return run.brainRow;
+    return this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(settings, run.audience);
   }
 
   /** Wave 1 run setup (WAVE1 §2.4, §4.6, §5): vision caps, budgets, knowledge, outside tools, hints, ui. */
