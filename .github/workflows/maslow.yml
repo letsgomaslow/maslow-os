@@ -2,9 +2,10 @@ name: Maslow OS downstream checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, maslow]
+  # Sync PRs target maslow; the owner's maslow -> main PR targets main.
   pull_request:
-    branches: [main]
+    branches: [main, maslow]
   # Lets the upstream sync workflow start these checks on a sync/upstream-*
   # branch when it pushes with the built-in token (which starts no workflows).
   workflow_dispatch:

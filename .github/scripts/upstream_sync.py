@@ -2,23 +2,27 @@
 """Maslow OS upstream sync helper (stdlib only).
 
 Keeps `origin/quattro` a fast-forward mirror of Omarchy `quattro`, prepares
-reviewed sync pull requests into `main`, classifies what each upstream batch
-touches against the `maslow-paths` map in DOWNSTREAM.md, and decides whether a
-sync pull request may be auto-merged.
+sync pull requests into `maslow`, classifies what each upstream batch touches
+against the `maslow-paths` map in DOWNSTREAM.md, and decides whether a sync pull
+request may be merged into `maslow`. `maslow` -> `main` is always a pull request
+the bot opens for the owner; the bot never merges it.
 
 Subcommands:
-  mirror     fast-forward origin/quattro to upstream/quattro (never forces)
-  classify   print the classification of an upstream range as JSON
-  check-map  report paths-map patterns that match no file (stale entries)
-  new-tag    exit 0 when the newest upstream tag is not yet in main
-  sync       create or update the sync branch and pull request, then evaluate it
-  evaluate   re-evaluate an open sync pull request (after CI finishes)
+  check-actions  fail unless upstream workflows are blocked or disabled here
+  mirror         fast-forward origin/quattro to upstream/quattro (never forces)
+  classify       print the classification of an upstream range as JSON
+  check-map      report stale paths-map patterns and boot-like upstream paths
+  new-tag        exit 0 when the newest upstream tag is in neither maslow nor main
+  sync           create or update the sync branch and PR into maslow, then decide
+  evaluate       re-evaluate an open sync pull request (after CI finishes)
 
-Nothing here pushes to main or maslow, force-pushes, or talks to omacom/omarchy
-beyond `git fetch`. See docs/upstream-sync-automation.md.
+Nothing here pushes main or maslow, merges into main, force-pushes, or talks to
+omacom/omarchy beyond `git fetch`. See docs/upstream-sync-automation.md.
 """
 
 import argparse
+import base64
+import fnmatch
 import datetime
 import json
 import os
@@ -31,13 +35,26 @@ import urllib.request
 CLASSES = ("risky", "owned", "shared", "upstream")
 RISK_LEVELS = ("low", "medium", "high")
 MARKER = "<!-- maslow-upstream-sync -->"
+PROMOTE_MARKER = "<!-- maslow-promotion -->"
 BRANCH_PREFIX = "sync/upstream-"
+SYNC_BASE = "maslow"      # the only branch the bot ever merges into
+PROMOTE_BASE = "main"     # reached only through an owner-reviewed PR from maslow
+# Workflows Maslow wrote. Every other workflow file is upstream's and must be
+# blocked or disabled before the bot moves upstream commits into this repo.
+MASLOW_WORKFLOWS = frozenset({"maslow.yml", "upstream-sync.yml"})
+# Path words that suggest boot, login or disk-unlock code. `check-map
+# --boot-report` lists upstream files matching these that the map leaves `upstream`.
+BOOT_HINT = re.compile(
+    r"boot|kernel|initr|initcpio|mkinit|limine|splash|greet|sddm|plymouth|(^|/|-)pam([./-]|$)|tpm|luks|crypt"
+    r"|secure|snap|(^|/|-)efi([./-]|$)|(^|/|-)esp([./-]|$)|uki|dtb|grub|loader|cmdline|fstab|systemd/system"
+    r"|hibernat|resume|recovery|firmware|factory-reset|sudoers|polkit|mkfs|partition", re.I)
 LABELS = {
     "upstream-sync": ("1d76db", "Automated upstream Omarchy sync"),
     "risk:low": ("0e8a16", "Upstream sync: upstream-owned paths only"),
     "risk:medium": ("fbca04", "Upstream sync: touches shared Maslow-modified paths"),
     "risk:high": ("b60205", "Upstream sync: conflicts, risky or Maslow-owned paths"),
     "sync:conflicts": ("d93f0b", "Upstream sync does not merge cleanly"),
+    "maslow-promotion": ("5319e7", "maslow -> main: owner review required, never merged by the bot"),
 }
 
 
@@ -148,6 +165,7 @@ def decide(mode, risk, conflicts, ci, ai=None, ci_finished=False, provenance=Non
     ai:   None when the AI step is not configured, else "low"|"medium"|"high"|"unknown"
     provenance: None when the branch tip is exactly the bot's clean merge, else why not
     Returns (action, reasons) where action is "auto-merge", "wait" or "review".
+    "auto-merge" means: merge this PR into `maslow` now (never into `main`).
     """
     reasons = []
     if mode != "auto":
@@ -165,9 +183,9 @@ def decide(mode, risk, conflicts, ci, ai=None, ci_finished=False, provenance=Non
     if reasons:
         return "review", reasons
     if ci == "success":
-        return "auto-merge", ["conflict-free, CI green, upstream-owned paths only, risk low"]
+        return "auto-merge", ["conflict-free, CI green, upstream-owned paths only, risk low: merge into maslow"]
     if ci == "missing" and ci_finished:
-        return "review", ["no required status checks reported on this PR; configure branch protection on main"]
+        return "review", ["no required status checks reported on this PR; configure branch protection on maslow"]
     return "wait", [f"required CI is {ci}"]
 
 
@@ -265,12 +283,41 @@ def analyse(base, target, rules, max_commits, head=None):
     }
 
 
-def check_provenance(head, upstream, main):
+def _in_trusted(commit, trusted):
+    return any(is_ancestor(commit, ref) for ref in trusted)
+
+
+def trailer(commit, key):
+    t = git("log", "-1", f"--format=%(trailers:key={key},valueonly)", commit).strip()
+    return t.splitlines()[-1].strip() if t else ""
+
+
+def check_base_provenance(commit, trusted):
+    """None when `commit` is in a trusted branch, or is the bot's clean merge of
+    two trusted commits (built when `maslow` and `main` have diverged)."""
+    if _in_trusted(commit, trusted):
+        return None
+    parents = git("rev-list", "--parents", "-n", "1", commit).split()[1:]
+    if len(parents) != 2 or trailer(commit, "Maslow-Sync-Base") != parents[1]:
+        return "branch contains commits that are neither in maslow/main nor automated merges"
+    if not all(_in_trusted(p, trusted) for p in parents):
+        return "integration merge joins commits that are not in maslow or main"
+    tree, conflicts = merge_tree(*parents)
+    if conflicts or tree != git("rev-parse", f"{commit}^{{tree}}"):
+        return "integration merge differs from a clean merge (hand edits need review)"
+    return None
+
+
+def check_provenance(head, upstream, trusted):
     """None when `head` is exactly a clean bot merge of a genuine upstream commit, else why not.
 
-    Auto-merge is only allowed for such a tip: anything else (a person's commit, a
-    conflict resolution, a branch someone pushed by hand) must be reviewed.
+    `trusted` lists the protected branches (`maslow`, `main`) whose history needs
+    no further check. Auto-merge is only allowed for such a tip: anything else (a
+    person's commit, a conflict resolution, a branch someone pushed by hand) must
+    be reviewed.
     """
+    if isinstance(trusted, str):
+        trusted = [trusted]
     parents = git("rev-list", "--parents", "-n", "1", head).split()[1:]
     if len(parents) != 2:
         return "branch tip is not an automated merge commit"
@@ -279,8 +326,8 @@ def check_provenance(head, upstream, main):
         return "branch tip is missing a matching Upstream-Sync trailer"
     if not is_ancestor(theirs, upstream):
         return "merged commit is not on the upstream quattro mirror"
-    if not is_ancestor(ours, main) and check_provenance(ours, upstream, main) is not None:
-        return "branch contains commits that are neither in main nor automated merges"
+    if check_base_provenance(ours, trusted) is not None and check_provenance(ours, upstream, trusted) is not None:
+        return "branch contains commits that are neither in maslow/main nor automated merges"
     tree, conflicts = merge_tree(ours, theirs)
     if conflicts or tree != git("rev-parse", f"{head}^{{tree}}"):
         return "branch tip differs from a clean merge (hand edits need review)"
@@ -310,12 +357,25 @@ def pick_batch_target(base, upstream, max_commits):
 
 
 def choose_base(main_ref, maslow_ref):
-    """quattro -> maslow -> main: build on maslow unless main already contains it."""
+    """The commit a sync branch is built on, plus a note for the PR.
+
+    Sync PRs always target `maslow`. When `main` has commits `maslow` lacks (feature
+    PRs merged into `main`), the branch is built on them too, so the PR into `maslow`
+    also brings `maslow` up to `main` and the classifier sees Maslow's real state.
+    Returns (ref or sha, note or None).
+    """
     if is_ancestor(main_ref, maslow_ref):
         return maslow_ref, None
     if is_ancestor(maslow_ref, main_ref):
-        return main_ref, f"`maslow` is behind `main`; the sync branch is built on `main` (fast-forward `maslow` to `main` when convenient)"
-    raise SyncError("origin/maslow and origin/main have diverged; reconcile them by hand before syncing")
+        return main_ref, "`maslow` is behind `main`; this PR also fast-forwards `maslow` to `main`"
+    tree, conflicts = merge_tree(maslow_ref, main_ref)
+    if conflicts:
+        raise SyncError("origin/maslow and origin/main have diverged and conflict "
+                        f"({', '.join(conflicts[:5])}); merge main into maslow by hand through a reviewed PR first")
+    sha = commit_tree(tree, [git("rev-parse", maslow_ref), git("rev-parse", main_ref)],
+                      f"Merge main into maslow for the upstream sync\n\n"
+                      f"Maslow-Sync-Base: {git('rev-parse', main_ref)}\n")
+    return sha, "`maslow` and `main` had diverged; the branch first merges `main` into `maslow` (clean)"
 
 
 # --------------------------------------------------------------------------
@@ -382,8 +442,18 @@ def ai_review(analysis, api_key, model):
     )
     try:
         with urllib.request.urlopen(req, timeout=300) as resp:
+            print(f"AI risk check: HTTP {resp.status}", file=sys.stderr)
             data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        # Log the status and the API's error type (never the request, which holds the key).
+        try:
+            etype = json.load(e).get("error", {}).get("type", "")
+        except Exception:  # noqa: BLE001 - the body is only diagnostic
+            etype = ""
+        print(f"::warning::AI risk check failed: HTTP {e.code} {etype}".rstrip(), file=sys.stderr)
+        return {"risk": "unknown", "summary": f"AI risk check failed: HTTP {e.code} {etype}".rstrip(), "concerns": []}
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+        print(f"::warning::AI risk check failed: {type(e).__name__}", file=sys.stderr)
         return {"risk": "unknown", "summary": f"AI risk check failed: {type(e).__name__}", "concerns": []}
     if data.get("stop_reason") == "refusal":
         return {"risk": "unknown", "summary": "AI risk check declined the request", "concerns": []}
@@ -396,7 +466,7 @@ def ai_review(analysis, api_key, model):
 # --------------------------------------------------------------------------
 
 def find_open_sync_pr(gh):
-    out = gh("pr", "list", "--repo", gh.repo, "--state", "open", "--base", "main",
+    out = gh("pr", "list", "--repo", gh.repo, "--state", "open", "--base", SYNC_BASE,
              "--json", "number,headRefName,headRefOid,isCrossRepository", "--limit", "50")
     # Never act on a fork's PR, whatever its branch is called.
     prs = [p for p in json.loads(out or "[]")
@@ -439,6 +509,11 @@ def pr_conflicting(gh, number):
     return json.loads(out or "{}").get("mergeable") == "CONFLICTING"
 
 
+def md_code(text):
+    """Inline-code a path from upstream so it cannot inject markdown."""
+    return "`" + str(text).replace("`", "'").replace("\n", " ").replace("\r", " ")[:300] + "`"
+
+
 def summary_markdown(analysis, decision, reasons, ai, base_note, upstream_url):
     short = analysis["target"][:12]
     lines = [MARKER, "## Upstream Omarchy sync", ""]
@@ -457,20 +532,20 @@ def summary_markdown(analysis, decision, reasons, ai, base_note, upstream_url):
     for title, files in (("Conflicting files", analysis["conflicts"]),
                          *[(f"{c} files", analysis["classes"][c]) for c in ("risky", "owned", "shared")]):
         if files:
-            shown = "\n".join(f"- `{f}`" for f in files[:200])
+            shown = "\n".join(f"- {md_code(f)}" for f in files[:200])
             more = f"\n- ... {len(files) - 200} more" if len(files) > 200 else ""
             lines += ["", f"<details><summary>{title} ({len(files)})</summary>", "", shown + more, "", "</details>"]
     if ai is not None:
         lines += ["", f"### AI risk check (advisory): {ai['risk']}", "", ai["summary"] or "(no summary)"]
         lines += [f"- {c}" for c in ai["concerns"]]
-    lines += ["", "Classes come from the `maslow-paths` map in DOWNSTREAM.md. Auto-merge happens only when there are no conflicts, required CI is green, only upstream-owned paths change, the risk is low and the AI check (if configured) agrees. See docs/upstream-sync-automation.md."]
+    lines += ["", "Classes come from the `maslow-paths` map in DOWNSTREAM.md. The bot merges this PR into `maslow` only when there are no conflicts, required CI is green, only upstream-owned paths change, the risk is low and the AI check (if configured) agrees. It never merges into `main`: `maslow` -> `main` is a separate PR for the owner. See docs/upstream-sync-automation.md."]
     return "\n".join(lines)
 
 
-def upsert_comment(gh, number, body):
+def upsert_comment(gh, number, body, marker=MARKER):
     out = gh.api(f"repos/{gh.repo}/issues/{number}/comments?per_page=100")
     for c in json.loads(out or "[]"):
-        if MARKER in (c.get("body") or ""):
+        if marker in (c.get("body") or ""):
             gh.api(f"repos/{gh.repo}/issues/comments/{c['id']}", method="PATCH", fields={"body": body}, write=True)
             return
     gh("pr", "comment", str(number), "--repo", gh.repo, "--body-file", "-", input=body, write=True)
@@ -481,27 +556,106 @@ def request_review(gh, number, reviewers):
         gh("pr", "edit", str(number), "--repo", gh.repo, "--add-reviewer", r, write=True, check=False)
 
 
+def disable_auto_merge(gh, number):
+    """Turn off auto-merge on a PR if anyone turned it on. Errors fail the run."""
+    if gh.dry_run:
+        print(f"DRY-RUN: ensure auto-merge is off on #{number}", file=sys.stderr)
+        return
+    out = gh("pr", "view", str(number), "--repo", gh.repo, "--json", "autoMergeRequest")
+    if json.loads(out or "{}").get("autoMergeRequest"):
+        gh("pr", "merge", str(number), "--repo", gh.repo, "--disable-auto", write=True)
+        print(f"auto-merge disabled on #{number}")
+
+
+def merge_sync_pr(gh, number, head_sha):
+    """Merge a sync PR into maslow, only if it still is one and its head is unchanged."""
+    out = gh("pr", "view", str(number), "--repo", gh.repo,
+             "--json", "baseRefName,headRefName,headRefOid,isCrossRepository")
+    info = json.loads(out or "{}")
+    if info.get("baseRefName") != SYNC_BASE:
+        raise SyncError(f"refusing to merge #{number}: its base is {info.get('baseRefName')!r}, the bot only merges into {SYNC_BASE}")
+    if not str(info.get("headRefName", "")).startswith(BRANCH_PREFIX) or info.get("isCrossRepository", True):
+        raise SyncError(f"refusing to merge #{number}: not a same-repository {BRANCH_PREFIX}* branch")
+    if info.get("headRefOid") != head_sha:
+        raise SyncError(f"refusing to merge #{number}: its head moved to {str(info.get('headRefOid'))[:12]}")
+    gh("pr", "merge", str(number), "--repo", gh.repo, "--merge", "--match-head-commit", head_sha, write=True)
+    print(f"merged #{number} into {SYNC_BASE} at {head_sha[:12]}")
+
+
 def act(gh, number, head_sha, analysis, args, ai, reviewers, base_note, upstream_url, ci_finished=False):
     mode = args.mode
     conflicts = analysis["conflicts"] or (not gh.dry_run and pr_conflicting(gh, number))
     if conflicts and not analysis["conflicts"]:
-        analysis["conflicts"] = ["(GitHub reports the PR as conflicting with main)"]
+        analysis["conflicts"] = ["(GitHub reports the PR as conflicting with maslow)"]
         analysis["final_risk"] = "high"
     ci = "missing" if gh.dry_run else ci_state(gh, number)
     decision, reasons = decide(mode, analysis["final_risk"], analysis["conflicts"], ci,
                                None if ai is None else ai["risk"], ci_finished,
-                               check_provenance(head_sha, args.upstream, args.main))
+                               check_provenance(head_sha, args.upstream, [args.maslow, args.main]))
     set_labels(gh, number, analysis["final_risk"], analysis["conflicts"])
     body = summary_markdown(analysis, decision, reasons, ai, base_note, upstream_url)
     upsert_comment(gh, number, body)
     if decision == "auto-merge":
-        p = gh("pr", "merge", str(number), "--repo", gh.repo, "--auto", "--merge",
-               "--match-head-commit", head_sha, write=True, check=False)
-        print(f"auto-merge requested for #{number} {p}")
-    elif decision == "review":
-        request_review(gh, number, reviewers)
+        # CI is already green, so merge directly (not --auto); a failure fails the job.
+        merge_sync_pr(gh, number, head_sha)
+    else:
+        # Nobody's earlier auto-merge request may outlive a non-merge decision.
+        disable_auto_merge(gh, number)
+        if decision == "review":
+            request_review(gh, number, reviewers)
     step_summary(body)
     return decision, reasons
+
+
+def promotion_markdown(main_ref, maslow_ref, rules):
+    merges = git("log", "--first-parent", "--merges", "--format=%h %s", f"{main_ref}..{maslow_ref}").splitlines()
+    classes = classify_paths(names(f"{main_ref}...{maslow_ref}"), rules)
+    lines = [PROMOTE_MARKER, "## Promote `maslow` to `main`", "",
+             f"- Commits in `maslow` not yet in `main`: **{count(f'{main_ref}..{maslow_ref}')}**",
+             f"- Merges on `maslow`: **{len(merges)}**", "",
+             "The bot opened this PR for the owner. It never merges it and never leaves auto-merge on it. "
+             "Review the risky and owned files, run the installed-system checks in docs/upstream-catchup-plan.md, "
+             "and merge with a merge commit.", "",
+             "| Class | Files |", "| --- | ---: |"]
+    lines += [f"| {c} | {len(classes[c])} |" for c in CLASSES]
+    for title, files in (("Merges", merges), ("risky files", classes["risky"]), ("owned files", classes["owned"])):
+        if files:
+            shown = "\n".join(f"- {md_code(f)}" for f in files[:200])
+            more = f"\n- ... {len(files) - 200} more" if len(files) > 200 else ""
+            lines += ["", f"<details><summary>{title} ({len(files)})</summary>", "", shown + more, "", "</details>"]
+    return "\n".join(lines)
+
+
+def ensure_promotion_pr(gh, args, rules, reviewers):
+    """Open (or refresh) the owner-reviewed maslow -> main PR. Never merges it."""
+    git("fetch", "--no-tags", args.origin_remote,
+        f"+refs/heads/{SYNC_BASE}:refs/remotes/{args.origin_remote}/{SYNC_BASE}",
+        f"+refs/heads/{PROMOTE_BASE}:refs/remotes/{args.origin_remote}/{PROMOTE_BASE}")
+    if not count(f"{args.main}..{args.maslow}"):
+        print("maslow has nothing that main lacks; no promotion PR needed")
+        return None
+    out = gh("pr", "list", "--repo", gh.repo, "--state", "open", "--base", PROMOTE_BASE, "--head", SYNC_BASE,
+             "--json", "number,headRefName,isCrossRepository", "--limit", "10")
+    prs = [p for p in json.loads(out or "[]")
+           if p["headRefName"] == SYNC_BASE and not p.get("isCrossRepository", True)]
+    if prs:
+        number = sorted(p["number"] for p in prs)[0]
+    elif gh.dry_run:
+        print(f"DRY-RUN: gh pr create --repo {gh.repo} --base {PROMOTE_BASE} --head {SYNC_BASE}")
+        return None
+    else:
+        url = gh("pr", "create", "--repo", gh.repo, "--base", PROMOTE_BASE, "--head", SYNC_BASE,
+                 "--title", "Promote maslow to main (owner review)", "--body-file", "-",
+                 input="Opened by the upstream sync bot. The owner reviews and merges this PR; the bot never does.\n",
+                 write=True)
+        if f"github.com/{gh.repo}/pull/" not in url:
+            raise SyncError(f"PR opened somewhere unexpected: {url}")
+        number = int(url.rstrip("/").rsplit("/", 1)[1])
+    disable_auto_merge(gh, number)
+    gh("pr", "edit", str(number), "--repo", gh.repo, "--add-label", "maslow-promotion", write=True)
+    upsert_comment(gh, number, promotion_markdown(args.main, args.maslow, rules), marker=PROMOTE_MARKER)
+    request_review(gh, number, reviewers)
+    return number
 
 
 def step_summary(text):
@@ -526,8 +680,180 @@ def finish_analysis(analysis, ai):
 
 
 # --------------------------------------------------------------------------
+# Upstream workflow precondition (check-actions)
+# --------------------------------------------------------------------------
+
+USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*['\"]?([^'\"\s#]+)", re.M)
+
+
+def workflow_jobs(text):
+    """{job id: [uses values]} from a workflow file, without a YAML library.
+
+    Job ids are the keys one indent level below the top-level `jobs:` key.
+    Returns {} when the file cannot be read that way (callers treat that as
+    "not blocked", which is the safe answer).
+    """
+    lines = text.splitlines()
+    try:
+        start = next(i for i, line in enumerate(lines) if re.match(r"^jobs:\s*(#.*)?$", line))
+    except StopIteration:
+        return {}
+    indent, jobs, current = None, {}, None
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        lead = len(line) - len(line.lstrip(" "))
+        if lead == 0:
+            break
+        if indent is None:
+            indent = lead
+        if lead == indent:
+            m = re.match(r"^\s*([A-Za-z0-9_-]+)\s*:", line)
+            if not m:
+                return {}
+            current = m.group(1)
+            jobs[current] = []
+        m = USES_RE.match(line)
+        if m and current:
+            jobs[current].append(m.group(1))
+    return jobs
+
+
+def action_allowed(action, allow, owner):
+    """Could the repository's Actions policy let `action` run? Errs towards yes."""
+    if not allow.get("enabled", True):
+        return False
+    policy = allow.get("allowed_actions", "all")
+    if policy == "all" or action.startswith("./") or action.startswith("docker://"):
+        return True
+    name = action.split("@", 1)[0].lower()
+    org = name.split("/", 1)[0]
+    if org == owner.lower():
+        return True
+    if policy == "local_only":
+        return False
+    if allow.get("github_owned_allowed") and org in ("actions", "github"):
+        return True
+    if allow.get("verified_allowed"):
+        return True  # cannot tell which creators are verified: assume allowed
+    for pat in allow.get("patterns_allowed") or []:
+        pat = pat.strip().lower()
+        if fnmatch.fnmatchcase(action.lower(), pat) or ("@" not in pat and fnmatch.fnmatchcase(name, pat)):
+            return True
+    return False
+
+
+def workflow_blocked(text, allow, owner):
+    """True when every job of the workflow uses at least one action the policy refuses."""
+    jobs = workflow_jobs(text)
+    return bool(jobs) and all(any(not action_allowed(a, allow, owner) for a in uses) for uses in jobs.values())
+
+
+def actions_precondition(foreign, maslow, states, allow, owner):
+    """Problems that must be fixed before upstream commits may enter this repository.
+
+    foreign: {path: text} of workflow files that are not Maslow's
+    maslow:  {path: text} of Maslow's own workflow files
+    states:  {path: state} from the Actions workflows API (registered workflows only)
+    allow:   the repository's Actions permissions (and selected-actions settings)
+    """
+    if not allow.get("enabled", True):
+        return []
+    problems = []
+    for path in sorted(foreign):
+        state = states.get(path, "")
+        if state.startswith("disabled"):
+            continue
+        if workflow_blocked(foreign[path], allow, owner):
+            continue
+        how = f"registered and {state}" if state else "not registered yet, so it cannot be disabled"
+        problems.append(f"{path}: {how}, and the Actions allowlist does not block all of its jobs")
+    for path in sorted(maslow):
+        for action in sorted(set(USES_RE.findall(maslow[path]))):
+            if not action_allowed(action, allow, owner):
+                problems.append(f"{path}: the Actions allowlist blocks Maslow's own action {action}")
+    return problems
+
+
+def maslow_action_patterns(maslow):
+    return sorted({a for text in maslow.values() for a in USES_RE.findall(text)
+                   if not a.startswith("./") and not a.startswith("docker://")})
+
+
+def cmd_check_actions(args):
+    gh = GH(args.repo)
+    owner = args.repo.split("/", 1)[0]
+    foreign, maslow = {}, {}
+    for ref in [r for r in args.refs.split(",") if r.strip()]:
+        if run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], check=False).returncode:
+            continue
+        for path in git("ls-tree", "--name-only", f"{ref}:.github/workflows", check=False).splitlines():
+            full = f".github/workflows/{path}"
+            if not full.endswith((".yml", ".yaml")):
+                continue
+            bucket = maslow if path in MASLOW_WORKFLOWS else foreign
+            bucket.setdefault(full, git("show", f"{ref}:{full}"))
+    try:
+        allow = json.loads(gh.api(f"repos/{gh.repo}/actions/permissions") or "{}")
+        if allow.get("allowed_actions") == "selected":
+            allow.update(json.loads(gh.api(f"repos/{gh.repo}/actions/permissions/selected-actions") or "{}"))
+        states = {w["path"]: w.get("state", "")
+                  for w in json.loads(gh.api(f"repos/{gh.repo}/actions/workflows?per_page=100") or "{}").get("workflows", [])}
+    except SyncError as e:
+        raise SyncError("cannot read the repository's Actions settings; the bot token needs "
+                        f"Administration: read and Actions: read on {gh.repo} ({e})")
+    problems = actions_precondition(foreign, maslow, states, allow, owner)
+    if not problems:
+        print(f"ok: {len(foreign)} upstream workflow file(s) are blocked or disabled in {gh.repo}")
+        return 0
+    patterns = ",".join(maslow_action_patterns(maslow))
+    print("Upstream workflows would run inside this repository with its tokens and secrets:")
+    for p in problems:
+        print(f"  - {p}")
+    print(f"""
+The bot refuses to move upstream commits into {gh.repo} until the owner does ONE of these:
+
+A. Restrict Actions to Maslow's own actions (works before GitHub has seen the upstream files):
+   Settings -> Actions -> General -> Actions permissions ->
+   "Allow {owner}, and select non-{owner}, actions and reusable workflows",
+   untick "Allow actions created by GitHub" and "Allow actions by Marketplace verified creators",
+   and allow exactly: {patterns}
+   or: gh api -X PUT repos/{gh.repo}/actions/permissions -F enabled=true -f allowed_actions=selected
+       gh api -X PUT repos/{gh.repo}/actions/permissions/selected-actions \\
+         -F github_owned_allowed=false -F verified_allowed=false {' '.join(f'-f patterns_allowed[]={p}' for p in patterns.split(',') if p)}
+
+B. Disable every listed workflow (only possible once GitHub has registered it):
+   gh workflow disable <file> --repo {gh.repo}
+
+Then re-run this job. See docs/upstream-sync-automation.md ("Upstream workflows").""")
+    raise SyncError(f"{len(problems)} upstream workflow problem(s); see the log for the owner steps")
+
+
+# --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
+
+def push_env():
+    """Environment that authenticates one `git push` with MASLOW_PUSH_TOKEN.
+
+    The checkout keeps no credentials (persist-credentials: false), so only the
+    workflow steps that push receive a token, and it never lands in .git/config
+    or on a command line.
+    """
+    token = os.environ.get("MASLOW_PUSH_TOKEN", "")
+    if not token:
+        return None
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env = dict(os.environ)
+    env.update({"GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"})
+    return env
+
+
+def git_push(remote, refspec):
+    run(["git", "push", remote, refspec], env=push_env())
+
 
 def cmd_mirror(args):
     git("fetch", "--no-tags", args.upstream_remote, f"+refs/heads/{args.branch}:refs/remotes/{args.upstream_remote}/{args.branch}")
@@ -542,7 +868,7 @@ def cmd_mirror(args):
     if args.dry_run:
         print(f"DRY-RUN: git push {args.origin_remote} {up}:refs/heads/{args.branch}")
         return 0
-    git("push", args.origin_remote, f"{up}:refs/heads/{args.branch}")
+    git_push(args.origin_remote, f"{up}:refs/heads/{args.branch}")
     print(f"fast-forwarded {args.origin_remote}/{args.branch} {mine[:12]} -> {up[:12]} ({count(f'{mine}..{up}')} commits)")
     return 0
 
@@ -553,8 +879,14 @@ def cmd_classify(args):
     return 0
 
 
+def boot_like_upstream(files, rules):
+    """Files that look like boot, login or disk-unlock code but classify as upstream."""
+    return sorted(f for f in files if BOOT_HINT.search(f) and classify_path(f, rules) == "upstream")
+
+
 def cmd_check_map(args):
-    """Report stale patterns, and `owned` patterns that also match upstream files."""
+    """Report stale patterns, `owned` patterns that also match upstream files, and
+    (with --boot-report) boot-like upstream files the map leaves `upstream`."""
     rules = load_rules(args.paths_map)
     files = set(git("ls-tree", "-r", "--name-only", args.ref).splitlines())
     upstream = set(git("ls-tree", "-r", "--name-only", args.upstream).splitlines()) if args.upstream else set()
@@ -565,7 +897,10 @@ def cmd_check_map(args):
         if cls == "owned":
             overlap = sorted(f for f in upstream if rx.match(f))
             if overlap:
-                problems.append(f"owned pattern also matches upstream files: {pat} ({', '.join(overlap[:5])}{' ...' if len(overlap) > 5 else ''})")
+                print(f"note: owned pattern also matches upstream files: {pat} ({', '.join(overlap[:5])}{' ...' if len(overlap) > 5 else ''})")
+    if args.boot_report:
+        for f in boot_like_upstream(upstream or files, rules):
+            problems.append(f"boot-like path classed upstream: {f}")
     for line in problems:
         print(line)
     return 1 if problems and args.strict else 0
@@ -577,10 +912,11 @@ def cmd_new_tag(args):
         print("no upstream tags")
         return 1
     tag = tags[0]
-    if is_ancestor(tag, args.main):
-        print(f"newest upstream tag {tag} is already in {args.main}")
-        return 1
-    print(f"newest upstream tag {tag} is not in {args.main}")
+    for ref in (args.maslow, args.main):
+        if run(["git", "rev-parse", "--verify", "-q", ref], check=False).returncode == 0 and is_ancestor(tag, ref):
+            print(f"newest upstream tag {tag} is already in {ref}")
+            return 1
+    print(f"newest upstream tag {tag} is in neither {args.maslow} nor {args.main}")
     return 0
 
 
@@ -594,10 +930,10 @@ def cmd_sync(args):
     if not args.no_gh:
         ensure_labels(gh)
     existing = None if args.no_gh else find_open_sync_pr(gh)
+    base, base_note = choose_base(args.main, args.maslow)
 
     if existing:
         number, branch, head = existing["number"], existing["headRefName"], existing["headRefOid"]
-        base_note = None
         git("fetch", "--no-tags", args.origin_remote, f"+refs/heads/{branch}:refs/remotes/{args.origin_remote}/{branch}")
         target = pick_batch_target(head, args.upstream, args.max_commits)
         increment_conflicts = []
@@ -608,24 +944,25 @@ def cmd_sync(args):
                 tree, increment_conflicts = merge_tree(head, target)
                 new = None if increment_conflicts else commit_merge(tree, head, target, count(f"{head}..{target}"))
             if new:
-                push_branch(args, new, branch, gh)
+                push_branch(args, new, branch, gh, pr_number=number)
                 head = new
             else:
                 target = upstream_target_of(head)
         else:
             target = upstream_target_of(head)
-        analysis = analyse(args.main, target, rules, args.max_commits, head=head)
+        analysis = analyse(base, target, rules, args.max_commits, head=head)
         if increment_conflicts:
             analysis["conflicts"] = sorted(set(analysis["conflicts"]) | set(increment_conflicts))
             analysis["risk"], analysis["risk_reasons"] = compute_risk(
                 analysis["classes"], analysis["conflicts"], analysis["commits"], args.max_commits)
             analysis["risk_reasons"].append("newer upstream commits conflict with this branch; resolve here or close the PR")
     else:
-        base, base_note = choose_base(args.main, args.maslow)
         target = pick_batch_target(base, args.upstream, args.max_commits)
         analysis = analyse(base, target, rules, args.max_commits)
         if analysis["commits"] == 0:
-            print("nothing to sync: main already contains upstream")
+            print("nothing to sync: maslow already contains upstream")
+            if not args.no_gh:
+                ensure_promotion_pr(gh, args, rules, reviewers)
             return 0
         branch = unique_branch(args)
         if analysis["conflicts"]:
@@ -645,6 +982,7 @@ def cmd_sync(args):
         step_summary(summary_markdown(analysis, decision, reasons, ai, base_note, upstream_url))
     else:
         decision, reasons = act(gh, number, head, analysis, args, ai, reviewers, base_note, upstream_url)
+        ensure_promotion_pr(gh, args, rules, reviewers)
     print(json.dumps({"pr": number, "branch": branch, "decision": decision, "reasons": reasons,
                       "risk": analysis["final_risk"], "commits": analysis["commits"]}))
     return 0
@@ -657,29 +995,38 @@ def cmd_evaluate(args):
     pr = find_open_sync_pr(gh)
     if not pr or (args.branch and pr["headRefName"] != args.branch):
         print("no open sync PR to evaluate")
+        ensure_promotion_pr(gh, args, rules, reviewers)
         return 0
     branch, head = pr["headRefName"], pr["headRefOid"]
     git("fetch", "--no-tags", args.origin_remote, f"+refs/heads/{branch}:refs/remotes/{args.origin_remote}/{branch}")
-    analysis = analyse(args.main, upstream_target_of(head), rules, args.max_commits, head=head)
+    base, base_note = choose_base(args.main, args.maslow)
+    analysis = analyse(base, upstream_target_of(head), rules, args.max_commits, head=head)
     ai = maybe_ai(analysis, args)
     finish_analysis(analysis, ai)
-    decision, reasons = act(gh, pr["number"], head, analysis, args, ai, reviewers, None,
+    decision, reasons = act(gh, pr["number"], head, analysis, args, ai, reviewers, base_note,
                             "https://github.com/omacom/omarchy", ci_finished=True)
+    ensure_promotion_pr(gh, args, rules, reviewers)
     print(json.dumps({"pr": pr["number"], "decision": decision, "reasons": reasons}))
     return 0
+
+
+def commit_tree(tree, parents, msg):
+    env = dict(os.environ)
+    env.setdefault("GIT_AUTHOR_NAME", "maslow-upstream-sync")
+    env.setdefault("GIT_AUTHOR_EMAIL", "maslow-upstream-sync@users.noreply.github.com")
+    env.setdefault("GIT_COMMITTER_NAME", env["GIT_AUTHOR_NAME"])
+    env.setdefault("GIT_COMMITTER_EMAIL", env["GIT_AUTHOR_EMAIL"])
+    args = ["git", "commit-tree", tree]
+    for p in parents:
+        args += ["-p", p]
+    return run(args + ["-F", "-"], input=msg, env=env).stdout.strip()
 
 
 def commit_merge(tree, base, target, commits):
     msg = (f"Merge upstream Omarchy quattro {target[:12]}\n\n"
            f"{commits} upstream commits. Prepared by .github/workflows/upstream-sync.yml.\n\n"
            f"Upstream-Sync: {target}\n")
-    env = dict(os.environ)
-    env.setdefault("GIT_AUTHOR_NAME", "maslow-upstream-sync")
-    env.setdefault("GIT_AUTHOR_EMAIL", "maslow-upstream-sync@users.noreply.github.com")
-    env.setdefault("GIT_COMMITTER_NAME", env["GIT_AUTHOR_NAME"])
-    env.setdefault("GIT_COMMITTER_EMAIL", env["GIT_AUTHOR_EMAIL"])
-    return run(["git", "commit-tree", tree, "-p", base, "-p", target, "-F", "-"],
-               input=msg, env=env).stdout.strip()
+    return commit_tree(tree, [base, target], msg)
 
 
 def unique_branch(args):
@@ -694,29 +1041,34 @@ def unique_branch(args):
     return name
 
 
-def push_branch(args, sha, branch, gh):
+def push_branch(args, sha, branch, gh, pr_number=None):
+    """Push a sync branch (never forced). Auto-merge is turned off first on its PR,
+    so a new increment can never ride an earlier auto-merge request."""
     if not branch.startswith(BRANCH_PREFIX):
         raise SyncError(f"refusing to push {branch}: only {BRANCH_PREFIX}* branches are written")
+    if pr_number is not None:
+        disable_auto_merge(gh, pr_number)
     if args.dry_run:
         print(f"DRY-RUN: git push {args.origin_remote} {sha}:refs/heads/{branch}")
         return
-    git("push", args.origin_remote, f"{sha}:refs/heads/{branch}")
+    git_push(args.origin_remote, f"{sha}:refs/heads/{branch}")
     if args.dispatch_ci:
         gh("workflow", "run", args.dispatch_ci, "--repo", gh.repo, "--ref", branch, write=True, check=False)
 
 
 def open_pr(gh, branch, analysis, base_note):
     title = f"Sync upstream Omarchy quattro {analysis['target'][:12]} ({analysis['commits']} commits)"
-    body = ("Automated upstream sync (`quattro` -> `maslow` -> `main`).\n\n"
+    body = ("Automated upstream sync (`quattro` -> `maslow`). The bot merges this PR into `maslow` only when every gate passes; "
+            "`maslow` -> `main` is a separate PR that only the owner merges.\n\n"
             "The bot comment below lists commit count, files by class, conflicts and the merge decision.\n\n"
             "Before merging by hand: read the risky, owned and shared files, run the installed-system checks the change needs, "
             "and merge with a merge commit (never squash or rebase, so later syncs stay incremental).\n")
     if base_note:
         body += f"\nNote: {base_note}\n"
     if gh.dry_run:
-        print(f"DRY-RUN: gh pr create --repo {gh.repo} --base main --head {branch} --title {title!r}")
+        print(f"DRY-RUN: gh pr create --repo {gh.repo} --base {SYNC_BASE} --head {branch} --title {title!r}")
         return 0
-    url = gh("pr", "create", "--repo", gh.repo, "--base", "main", "--head", branch,
+    url = gh("pr", "create", "--repo", gh.repo, "--base", SYNC_BASE, "--head", branch,
              "--title", title, "--body-file", "-", input=body, write=True)
     if f"github.com/{gh.repo}/pull/" not in url:
         raise SyncError(f"PR opened somewhere unexpected: {url}")
@@ -728,9 +1080,10 @@ def main(argv=None):
     ap.add_argument("--paths-map", default="DOWNSTREAM.md")
     ap.add_argument("--dry-run", action="store_true")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    repo_default = os.environ.get("GITHUB_REPOSITORY", "letsgomaslow/maslow-os")
 
     def common(p):
-        p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "letsgomaslow/maslow-os"))
+        p.add_argument("--repo", default=repo_default)
         p.add_argument("--origin-remote", default="origin")
         p.add_argument("--main", default="origin/main")
         p.add_argument("--maslow", default="origin/maslow")
@@ -741,6 +1094,12 @@ def main(argv=None):
         p.add_argument("--ai-model", default=os.environ.get("MASLOW_SYNC_AI_MODEL") or "claude-opus-5-5")
         p.add_argument("--no-ai", action="store_true")
         p.add_argument("--dispatch-ci", default=os.environ.get("MASLOW_SYNC_DISPATCH_CI", ""))
+
+    p = sub.add_parser("check-actions")
+    p.add_argument("--repo", default=repo_default)
+    p.add_argument("--refs", default="HEAD,upstream/quattro,origin/quattro,origin/maslow,origin/main",
+                   help="comma-separated refs whose .github/workflows are checked")
+    p.set_defaults(fn=cmd_check_actions)
 
     p = sub.add_parser("mirror")
     p.add_argument("--upstream-remote", default="upstream")
@@ -757,12 +1116,15 @@ def main(argv=None):
     p = sub.add_parser("check-map")
     p.add_argument("--ref", default="HEAD")
     p.add_argument("--upstream", default="")
+    p.add_argument("--boot-report", action="store_true",
+                   help="also list boot-like upstream files the map leaves as upstream")
     p.add_argument("--strict", action="store_true")
     p.set_defaults(fn=cmd_check_map)
 
     p = sub.add_parser("new-tag")
     p.add_argument("--upstream", default="origin/quattro")
     p.add_argument("--main", default="origin/main")
+    p.add_argument("--maslow", default="origin/maslow")
     p.set_defaults(fn=cmd_new_tag)
 
     p = sub.add_parser("sync")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for upstream_sync.py: python3 -m unittest discover -s .github/scripts"""
 
+import json
 import os
 import subprocess
 import sys
@@ -129,17 +130,106 @@ class RealMapTests(unittest.TestCase):
     def test_maslow_areas_are_owned(self):
         for p in ["voice/maslow_voice/app.py", "free_ai/router/x.py", "branding/logos/a.svg",
                   "themes/maslow-dark/colors.toml", "bin/maslow", "bin/omarchy-launch-hub",
-                  "DOWNSTREAM.md", "docs/handoffs/x.md", "shell/plugins/maslow-ai-setup/Panel.qml"]:
+                  "DOWNSTREAM.md", "docs/handoffs/x.md", "shell/plugins/maslow-ai-setup/Panel.qml",
+                  # the plan's stricter classes win over the old shared ones
+                  "README.md", "AGENTS.md", "CLAUDE.md", "install/user/first-run/welcome.sh",
+                  "install/user/first-run/setup-agent.sh", "bin/omarchy-setup-finish",
+                  "install/helpers/agent.sh", "bin/omarchy-provision-owner", "docs/upstream-catchup-plan.md"]:
             self.assertEqual(u.classify_path(p, self.rules), "owned", p)
 
     def test_upstream_lookalikes_stay_upstream(self):
         for p in ["bin/omarchy-agent-account-add", "bin/omarchy-voice", "themes/tokyo-night/colors.toml",
-                  "bin/omarchy-theme-set", "default/hypr/apps/foo.lua"]:
+                  "bin/omarchy-theme-list", "default/hypr/apps/foo.lua", "shell/plugins/agents/Panel.qml"]:
             self.assertEqual(u.classify_path(p, self.rules), "upstream", p)
 
+    def test_package_lists_and_updater_are_risky(self):
+        for p in ["install/omarchy-base.packages", "install/omarchy-other.packages",
+                  "default/omarchy/curated.packages", "bin/omarchy-update-runtime-guard",
+                  "bin/omarchy-channel-set", "bin/omarchy-pkg-available"]:
+            self.assertEqual(u.classify_path(p, self.rules), "risky", p)
+
     def test_shared(self):
-        for p in ["README.md", "AGENTS.md", "shell/plugins/menu/Menu.qml"]:
+        for p in ["LICENSE", "shell/plugins/menu/Menu.qml", "default/omarchy/omarchy-menu.jsonc",
+                  "install/hardware/all.sh", "manual/01-welcome.md"]:
             self.assertEqual(u.classify_path(p, self.rules), "shared", p)
+
+
+# Every one of these is a boot, login or disk-unlock path that upstream actually
+# ships or changes (the H2 list from the review). None may ever classify as
+# anything but risky, or a batch touching it could be merged by the bot.
+KNOWN_BOOT_PATHS = [
+    "bin/omarchy-boot-cmdline", "bin/omarchy-boot-rebuild", "bin/omarchy-boot-sync",
+    "bin/omarchy-boot-switch", "bin/omarchy-boot-partitions", "bin/omarchy-boot-backend",
+    "bin/omarchy-boot-notify", "bin/omarchy-boot-sync-initcpio", "bin/omarchy-provision-next-boot",
+    "bin/omarchy-update-boot", "bin/omarchy-update-boot-splash", "bin/omarchy-kernel",
+    "bin/omarchy-refresh-limine", "bin/omarchy-plymouth-set", "bin/omarchy-luks-tpm2",
+    "bin/omarchy-hw-tpm2", "bin/omarchy-hibernation-setup", "bin/omarchy-system-factory-reset",
+    "bin/omarchy-security-secure-boot", "bin/omarchy-security-tpm", "bin/omarchy-security-fido2",
+    "bin/omarchy-security-passwordless-login", "bin/omarchy-setup-security-secure-boot-resume",
+    "bin/omarchy-setup-security-fingerprint-enroll", "bin/omarchy-apply-fingerprint-pam",
+    "bin/omarchy-theme-set-splash", "bin/omarchy-update-qualcomm-device-trees",
+    "default/systemd/system/omarchy-boot-confirm.service", "default/systemd/system/omarchy-boot-sync.service",
+    "default/systemd/system/systemd-tpm2-setup-early.service.d/omarchy.conf",
+    "default/boot/cmdline-defaults.conf", "default/boot/loader.conf", "default/boot/pacman/95-omarchy-boot-trial.hook",
+    "default/boot/snapper/20-omarchy-boot", "default/limine/limine.conf",
+    "default/initcpio/hooks/omarchy-restore", "default/initcpio/install/omarchy-snapshot-overlay",
+    "default/libalpm/hooks/90-omarchy-boot-splash.hook", "default/libalpm/hooks/91-omarchy-initcpio-rebuild.hook",
+    "default/splash/answer", "default/splash/omarchy/logo.png", "default/plymouth/omarchy.script",
+    "default/sddm/omarchy/Main.qml", "default/snapper/root", "default/hypr/cloud.pam",
+    "default/polkit/org.omarchy.security-tpm.policy",
+    "etc/initcpio/hooks/omarchy-splash", "etc/initcpio/install/omarchy-splash",
+    "etc/mkinitcpio.conf.d/omarchy_vconsole.conf", "etc/mkinitcpio.conf.d/omarchy_compression.conf",
+    "etc/limine-entry-tool.d/omarchy-defaults.conf", "etc/kernel/cmdline",
+    "etc/pam.d/greetd-greeter", "etc/pam.d/sddm-autologin",
+    "etc/systemd/system/greetd.service.d/omarchy.conf", "etc/systemd/system/greetd.service.d/override.conf",
+    "etc/systemd/system/snapper-cleanup.service.d/omarchy.conf",
+    "etc/systemd/system/systemd-tpm2-setup-early.service.d/omarchy.conf",
+    "etc/systemd/system/plymouth-reboot.service", "etc/systemd/system/systemd-hibernate.service.d/x.conf",
+    "etc/security/faillock.conf", "etc/sudoers.d/omarchy-tzupdate", "etc/plymouth/plymouthd.conf",
+    "install/login/greetd.sh", "install/login/plymouth.sh", "install/login/limine-snapper.sh",
+    "install/hardware/qualcomm/initramfs.sh", "install/hardware/qualcomm/dtb-uki.sh",
+    "install/hardware/acer/fix-acer-aspire-16-ai-boot.sh", "install/hardware/anduril/fix-anduril-bluechip-boot.sh",
+    "install/hardware/asus/fix-asus-vivobook-s15-boot.sh", "install/hardware/asus/fix-asus-vivobook-s16-boot.sh",
+    "install/hardware/asus/fix-asus-zenbook-14-ux3480qa-boot.sh", "install/hardware/asus/fix-asus-zenbook-a14-boot.sh",
+    "install/hardware/asus/fix-asus-zenbook-a14-ux3407na-boot.sh", "install/hardware/asus/fix-asus-zenbook-a16-boot.sh",
+    "install/hardware/hp/fix-hp-omnibook-3-16-ct0-boot.sh", "install/hardware/hp/fix-hp-omnibook-x14-boot.sh",
+    "install/hardware/lenovo/fix-lenovo-ideacentre-mini-boot.sh",
+    "install/hardware/lenovo/fix-lenovo-yoga-slim-7-14q8y11-boot.sh",
+    "install/hardware/microsoft/fix-surface-pro-11-boot.sh", "install/hardware/nvidia/dgx-spark-boot.sh",
+    "install/hardware/fix-new-vendor-boot.sh", "install/config/snapper.sh",
+    "migrations/1789325478.sh", "migrations/1795834060.sh", ".github/workflows/i18n-sync.yml",
+    "install/omarchy-base.packages", "default/pacman/pacman-stable.conf", "bin/omarchy-update",
+    "bin/omarchy-system-factory-reset-finish", "install/provisioning/omarchy-system-factory-reset-finish.service",
+    "install/config/lockscreen-pam.sh", "default/systemd/system-sleep/fprintd-resume",
+    "default/polkit/org.omarchy.pkg-add-curated.policy", "shell/plugins/polkit/PolkitAgent.qml",
+    "install/hardware/intel/sof-firmware.sh",
+]
+
+
+class BootPathTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "DOWNSTREAM.md"), encoding="utf-8") as f:
+            cls.rules = u.parse_paths_map(f.read())
+
+    def test_known_boot_paths_are_risky(self):
+        wrong = [p for p in KNOWN_BOOT_PATHS if u.classify_path(p, self.rules) != "risky"]
+        self.assertEqual(wrong, [], "boot paths that are not risky")
+
+    def test_risky_wins_even_when_maslow_added_or_modified_the_path(self):
+        for p in KNOWN_BOOT_PATHS:
+            self.assertEqual(u.classify_path(p, self.rules, frozenset([p]), frozenset([p])), "risky", p)
+
+    def test_directory_keywords_match_directories_not_just_file_names(self):
+        rules = u.parse_paths_map("```maslow-paths\nrisky **/*greetd*\nrisky **/*greetd*/**\n```\n")
+        self.assertEqual(u.classify_path("etc/systemd/system/greetd.service.d/a.conf", rules), "risky")
+        self.assertEqual(u.classify_path("greetd/x", rules), "risky")
+        self.assertEqual(u.classify_path("etc/greetd.toml", rules), "risky")
+
+    def test_boot_report_flags_unmapped_boot_like_files(self):
+        rules = u.parse_paths_map("```maslow-paths\nrisky default/boot/**\n```\n")
+        got = u.boot_like_upstream(["default/boot/a", "bin/omarchy-kernel", "bin/omarchy-theme-set"], rules)
+        self.assertEqual(got, ["bin/omarchy-kernel"])
 
 
 class RiskTests(unittest.TestCase):
@@ -198,7 +288,10 @@ class DecideTests(unittest.TestCase):
     def test_missing_checks_after_ci_needs_review(self):
         action, reasons = u.decide("auto", "low", [], "missing", ci_finished=True)
         self.assertEqual(action, "review")
-        self.assertIn("branch protection", reasons[0])
+        self.assertIn("branch protection on maslow", reasons[0])
+
+    def test_merge_target_is_maslow(self):
+        self.assertIn("maslow", u.decide("auto", "low", [], "success")[1][0])
 
     def test_reasons_accumulate(self):
         action, reasons = u.decide("pr", "high", ["a"], "failure", ai="high")
@@ -337,8 +430,39 @@ class GitTests(unittest.TestCase):
         self.sh("git", "checkout", "-q", "maslow")
         self.write("y", "1\n")
         self.commit("maslow diverges")
+        base, note = u.choose_base("main", "maslow")
+        self.assertIn("diverged", note)
+        self.assertTrue(u.is_ancestor("main", base) and u.is_ancestor("maslow", base))
+        self.assertIsNone(u.check_base_provenance(base, ["maslow", "main"]))
+        # A conflicting divergence is left to a person.
+        self.write("x", "maslow side\n")
+        self.commit("conflict on maslow")
         with self.assertRaises(u.SyncError):
             u.choose_base("main", "maslow")
+
+    def test_provenance_accepts_bot_merge_on_integration_base(self):
+        self.sh("git", "branch", "maslow", "main")
+        self.sh("git", "checkout", "-q", "main")
+        self.write("feature", "1\n")
+        self.commit("feature on main")
+        self.sh("git", "checkout", "-q", "maslow")
+        self.write("synced", "1\n")
+        self.commit("earlier sync on maslow")
+        base, _ = u.choose_base("main", "maslow")
+        self.sh("git", "checkout", "-q", "quattro")
+        self.write("app.txt", "2\n")
+        target = self.commit("upstream change")
+        tree, conflicts = u.merge_tree(base, target)
+        self.assertEqual(conflicts, [])
+        merge = u.commit_merge(tree, base, target, 1)
+        self.assertIsNone(u.check_provenance(merge, "quattro", ["maslow", "main"]))
+        # A hand-made "integration" commit is not trusted.
+        self.sh("git", "checkout", "-q", "--detach", "maslow")
+        self.write("evil", "1\n")
+        evil = self.commit("hand commit")
+        tree, _ = u.merge_tree(evil, target)
+        forged = u.commit_merge(tree, evil, target, 1)
+        self.assertIsNotNone(u.check_provenance(forged, "quattro", ["maslow", "main"]))
 
     def bot_merge(self):
         self.sh("git", "checkout", "-q", "quattro")
@@ -392,6 +516,226 @@ class GitTests(unittest.TestCase):
             with self.assertRaises(u.SyncError):
                 u.push_branch(Args, "deadbeef", bad, None)
         u.push_branch(Args, "deadbeef", "sync/upstream-20270101", None)
+
+
+class FakeGH:
+    """Records gh calls; answers `pr view` from a dict."""
+
+    def __init__(self, view=None, dry_run=False, fail_merge=False):
+        self.repo = "letsgomaslow/maslow-os"
+        self.dry_run = dry_run
+        self.view = view or {}
+        self.calls = []
+        self.fail_merge = fail_merge
+
+    def __call__(self, *args, check=True, write=False, input=None):
+        self.calls.append(args)
+        if args[:2] == ("pr", "view"):
+            return json.dumps(self.view)
+        if args[:2] == ("pr", "merge") and self.fail_merge and check:
+            raise u.SyncError("merge refused")
+        if args[:2] == ("pr", "list"):
+            return "[]"
+        return ""
+
+    def api(self, path, method="GET", fields=None, write=False, check=True):
+        self.calls.append(("api", method, path))
+        return "[]"
+
+    def merges(self):
+        return [c for c in self.calls if c[:2] == ("pr", "merge")]
+
+
+class MergeGateTests(unittest.TestCase):
+    HEAD = "a" * 40
+    GOOD = {"baseRefName": "maslow", "headRefName": "sync/upstream-20270104", "headRefOid": "a" * 40,
+            "isCrossRepository": False, "autoMergeRequest": None}
+
+    def test_direct_merge_with_match_head_commit_and_no_auto(self):
+        gh = FakeGH(dict(self.GOOD))
+        u.merge_sync_pr(gh, 7, self.HEAD)
+        (merge,) = gh.merges()
+        self.assertIn("--match-head-commit", merge)
+        self.assertIn(self.HEAD, merge)
+        self.assertIn("--merge", merge)
+        self.assertNotIn("--auto", merge)
+
+    def test_never_merges_into_main_or_foreign_branches(self):
+        for bad in ({"baseRefName": "main"}, {"baseRefName": "stable"}, {"headRefName": "maslow"},
+                    {"headRefName": "feature/x"}, {"isCrossRepository": True}, {"headRefOid": "b" * 40}):
+            gh = FakeGH(dict(self.GOOD, **bad))
+            with self.assertRaises(u.SyncError, msg=str(bad)):
+                u.merge_sync_pr(gh, 7, self.HEAD)
+            self.assertEqual(gh.merges(), [], bad)
+
+    def test_merge_failure_fails_the_step(self):
+        with self.assertRaises(u.SyncError):
+            u.merge_sync_pr(FakeGH(dict(self.GOOD), fail_merge=True), 7, self.HEAD)
+
+    def test_disable_auto_merge_only_when_on(self):
+        gh = FakeGH(dict(self.GOOD))
+        u.disable_auto_merge(gh, 7)
+        self.assertEqual(gh.merges(), [])
+        gh = FakeGH(dict(self.GOOD, autoMergeRequest={"enabledBy": {"login": "x"}}))
+        u.disable_auto_merge(gh, 7)
+        self.assertEqual(gh.merges(), [("pr", "merge", "7", "--repo", gh.repo, "--disable-auto")])
+
+    def test_disable_auto_merge_errors_propagate(self):
+        gh = FakeGH(dict(self.GOOD, autoMergeRequest={"x": 1}), fail_merge=True)
+        with self.assertRaises(u.SyncError):
+            u.disable_auto_merge(gh, 7)
+
+    def test_push_to_existing_pr_disables_auto_merge_first(self):
+        class Args:
+            dry_run = True
+            origin_remote = "origin"
+            dispatch_ci = ""
+        gh = FakeGH(dict(self.GOOD, autoMergeRequest={"x": 1}))
+        gh.dry_run = False
+        u.push_branch(Args, "deadbeef", "sync/upstream-20270104", gh, pr_number=7)
+        self.assertIn(("pr", "merge", "7", "--repo", gh.repo, "--disable-auto"), gh.calls)
+
+    def _act(self, decision, view):
+        gh = FakeGH(view)
+        orig = (u.decide, u.check_provenance, u.ci_state, u.pr_conflicting, u.step_summary)
+        u.decide = lambda *a, **k: (decision, ["x"])
+        u.check_provenance = lambda *a, **k: None
+        u.ci_state = lambda *a, **k: "success"
+        u.pr_conflicting = lambda *a, **k: False
+        u.step_summary = lambda *a, **k: None
+        try:
+            class Args:
+                mode = "auto"
+                upstream = "origin/quattro"
+                main = "origin/main"
+                maslow = "origin/maslow"
+            analysis = {"target": "b" * 40, "commits": 1, "final_risk": "low", "risk_reasons": ["r"],
+                        "conflicts": [], "classes": {c: [] for c in u.CLASSES}}
+            u.act(gh, 7, self.HEAD, analysis, Args, None, ["rakeshdavid"], None, "https://x")
+        finally:
+            u.decide, u.check_provenance, u.ci_state, u.pr_conflicting, u.step_summary = orig
+        return gh
+
+    def test_every_non_merge_decision_revokes_auto_merge(self):
+        for decision in ("review", "wait"):
+            gh = self._act(decision, dict(self.GOOD, autoMergeRequest={"x": 1}))
+            self.assertEqual(gh.merges(), [("pr", "merge", "7", "--repo", gh.repo, "--disable-auto")], decision)
+
+    def test_merge_decision_merges_directly(self):
+        gh = self._act("auto-merge", dict(self.GOOD))
+        self.assertEqual(len(gh.merges()), 1)
+        self.assertNotIn("--auto", gh.merges()[0])
+
+
+class ActionsPreconditionTests(unittest.TestCase):
+    UPSTREAM_WF = """name: Tests
+on:
+  push:
+    branches: [quattro]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: test/all
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - name: verify
+        uses: github/gh-actions-lock@verify/v0.5.1
+"""
+    RUN_ONLY_WF = """on: push
+jobs:
+  sneaky:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh pr merge --admin
+"""
+    MASLOW_WF = """on: push
+jobs:
+  a:
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+"""
+    STRICT = {"enabled": True, "allowed_actions": "selected", "github_owned_allowed": False,
+              "verified_allowed": False, "patterns_allowed": ["actions/checkout@v4", "actions/setup-node@v4"]}
+
+    def test_workflow_jobs_parses_jobs_and_uses(self):
+        jobs = u.workflow_jobs(self.UPSTREAM_WF)
+        self.assertEqual(sorted(jobs), ["lock", "test"])
+        self.assertEqual(jobs["test"], ["actions/checkout@v7.0.1"])
+        self.assertEqual(u.workflow_jobs("no jobs here"), {})
+
+    def test_allow_all_blocks_nothing(self):
+        allow = {"enabled": True, "allowed_actions": "all"}
+        problems = u.actions_precondition({".github/workflows/test.yml": self.UPSTREAM_WF}, {}, {}, allow, "letsgomaslow")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("not registered", problems[0])
+
+    def test_strict_allowlist_blocks_upstream_but_not_maslow(self):
+        problems = u.actions_precondition({".github/workflows/test.yml": self.UPSTREAM_WF},
+                                          {".github/workflows/maslow.yml": self.MASLOW_WF}, {}, self.STRICT, "letsgomaslow")
+        self.assertEqual(problems, [])
+
+    def test_github_owned_allowed_lets_upstream_run(self):
+        allow = dict(self.STRICT, github_owned_allowed=True)
+        self.assertTrue(u.actions_precondition({".github/workflows/test.yml": self.UPSTREAM_WF}, {}, {}, allow, "letsgomaslow"))
+
+    def test_a_job_with_only_run_steps_is_never_blocked_by_an_allowlist(self):
+        problems = u.actions_precondition({".github/workflows/x.yml": self.RUN_ONLY_WF}, {}, {}, self.STRICT, "letsgomaslow")
+        self.assertEqual(len(problems), 1)
+
+    def test_disabled_workflow_passes(self):
+        allow = {"enabled": True, "allowed_actions": "all"}
+        states = {".github/workflows/x.yml": "disabled_manually"}
+        self.assertEqual(u.actions_precondition({".github/workflows/x.yml": self.RUN_ONLY_WF}, {}, states, allow, "o"), [])
+        states = {".github/workflows/x.yml": "active"}
+        self.assertIn("active", u.actions_precondition({".github/workflows/x.yml": self.RUN_ONLY_WF}, {}, states, allow, "o")[0])
+
+    def test_allowlist_that_blocks_maslow_is_reported(self):
+        allow = dict(self.STRICT, patterns_allowed=[])
+        problems = u.actions_precondition({}, {".github/workflows/maslow.yml": self.MASLOW_WF}, {}, allow, "letsgomaslow")
+        self.assertEqual(len(problems), 2)
+
+    def test_patterns(self):
+        allow = dict(self.STRICT, patterns_allowed=["octo/*"])
+        self.assertTrue(u.action_allowed("octo/thing@v1", allow, "o"))
+        self.assertTrue(u.action_allowed("./local", allow, "o"))
+        self.assertTrue(u.action_allowed("letsgomaslow/x@v1", allow, "letsgomaslow"))
+        self.assertFalse(u.action_allowed("actions/checkout@v7.0.1", self.STRICT, "o"))
+        self.assertFalse(u.action_allowed("x/y@v1", {"enabled": True, "allowed_actions": "local_only"}, "o"))
+
+    def test_real_maslow_workflows_pass_the_recommended_allowlist(self):
+        wf = os.path.join(ROOT, ".github", "workflows")
+        maslow = {}
+        for name in u.MASLOW_WORKFLOWS:
+            with open(os.path.join(wf, name), encoding="utf-8") as f:
+                maslow[f".github/workflows/{name}"] = f.read()
+        allow = dict(self.STRICT, patterns_allowed=u.maslow_action_patterns(maslow))
+        self.assertEqual(u.actions_precondition({".github/workflows/test.yml": self.UPSTREAM_WF},
+                                                maslow, {}, allow, "letsgomaslow"), [])
+
+
+class MiscTests(unittest.TestCase):
+    def test_md_code_escapes(self):
+        self.assertEqual(u.md_code("a`b\nc"), "`a'b c`")
+
+    def test_push_env_keeps_token_off_argv(self):
+        old = os.environ.get("MASLOW_PUSH_TOKEN")
+        os.environ["MASLOW_PUSH_TOKEN"] = "tok"
+        try:
+            env = u.push_env()
+        finally:
+            if old is None:
+                os.environ.pop("MASLOW_PUSH_TOKEN")
+            else:
+                os.environ["MASLOW_PUSH_TOKEN"] = old
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/.extraheader")
+        self.assertIn("AUTHORIZATION: basic ", env["GIT_CONFIG_VALUE_0"])
+        self.assertNotIn("tok", env["GIT_CONFIG_VALUE_0"])
 
 
 if __name__ == "__main__":

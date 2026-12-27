@@ -3,11 +3,21 @@
 # Controlled by the repository variable MASLOW_UPSTREAM_SYNC:
 #   off (default when unset)  do nothing
 #   mirror                    daily fast-forward of origin/quattro only
-#   pr                        mirror + weekly sync PR into main, never auto-merged
-#   auto                      pr + auto-merge when every gate passes
+#   pr                        mirror + weekly sync PR into maslow, never merged by the bot
+#   auto                      pr + the bot merges a sync PR into maslow when every gate passes
 #
-# This workflow never pushes main or maslow, never force-pushes, and only
-# fetches from omacom/omarchy.
+# The bot only ever merges into `maslow`. `maslow` -> `main` is always a PR the
+# bot opens for the owner and never merges. This workflow never pushes main or
+# maslow, never force-pushes, and only fetches from omacom/omarchy.
+#
+# Every job first runs `check-actions`, which fails unless upstream's own
+# workflows are blocked by the repository's Actions allowlist or disabled, so
+# they can never run here with this repository's tokens.
+#
+# Credentials: checkouts keep no token (persist-credentials: false). The bot
+# token reaches only the steps that call the GitHub API or push. Prefer a
+# GitHub App (vars.MASLOW_SYNC_APP_ID + secrets.MASLOW_SYNC_APP_KEY) over the
+# MASLOW_SYNC_TOKEN PAT.
 
 name: Upstream Omarchy sync
 
@@ -55,7 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write # push refs/heads/quattro only
+      contents: read # the push itself uses the bot token, limited by the push ruleset
     outputs:
       new_tag: ${{ steps.tag.outputs.new_tag }}
     steps:
@@ -63,25 +73,41 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.MASLOW_SYNC_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Mint the bot's GitHub App token
+        id: app
+        if: vars.MASLOW_SYNC_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.MASLOW_SYNC_APP_ID }}
+          private-key: ${{ secrets.MASLOW_SYNC_APP_KEY }}
       - name: Fetch upstream
         run: |
           git remote add upstream "$UPSTREAM_URL"
           git fetch --no-tags upstream +refs/heads/quattro:refs/remotes/upstream/quattro
           git fetch --no-tags upstream '+refs/tags/v*:refs/tags/upstream/v*'
+          git fetch --no-tags origin +refs/heads/quattro:refs/remotes/origin/quattro +refs/heads/maslow:refs/remotes/origin/maslow
+      - name: Require upstream workflows to be blocked or disabled
+        # A dry run only reports; a real run stops here until the owner has acted.
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.MASLOW_SYNC_TOKEN }}
+        run: python3 .github/scripts/upstream_sync.py check-actions --repo "$GITHUB_REPOSITORY"
       - name: Fast-forward origin/quattro
+        env:
+          MASLOW_PUSH_TOKEN: ${{ steps.app.outputs.token || secrets.MASLOW_SYNC_TOKEN || github.token }}
         run: python3 .github/scripts/upstream_sync.py $DRY_RUN_FLAG mirror
       - name: Check for a new upstream tag
         id: tag
         run: |
-          if python3 .github/scripts/upstream_sync.py new-tag --upstream upstream/quattro --main origin/main; then
+          if python3 .github/scripts/upstream_sync.py new-tag --upstream upstream/quattro --main origin/main --maslow origin/maslow; then
             echo "new_tag=true" >> "$GITHUB_OUTPUT"
           else
             echo "new_tag=false" >> "$GITHUB_OUTPUT"
           fi
 
   sync:
-    name: Prepare sync PR
+    name: Prepare sync PR into maslow
     needs: mirror
     if: >-
       (vars.MASLOW_UPSTREAM_SYNC == 'pr' || vars.MASLOW_UPSTREAM_SYNC == 'auto') &&
@@ -91,31 +117,44 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write # push sync/upstream-* branches only (enforced in the script)
-      pull-requests: write # open/update the sync PR, request review, enable auto-merge
+      contents: read
+      pull-requests: write # only used when no bot token is set
       issues: write # labels and the summary comment
-      actions: write # dispatch CI on the sync branch when no MASLOW_SYNC_TOKEN is set
+      actions: write # dispatch CI on the sync branch when no bot token is set
       checks: read
       statuses: read
-    env:
-      GH_TOKEN: ${{ secrets.MASLOW_SYNC_TOKEN || github.token }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      # Pushes made with the built-in token do not start other workflows, so
-      # start the required checks explicitly in that case.
-      MASLOW_SYNC_DISPATCH_CI: ${{ secrets.MASLOW_SYNC_TOKEN == '' && 'maslow.yml' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.MASLOW_SYNC_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Mint the bot's GitHub App token
+        id: app
+        if: vars.MASLOW_SYNC_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.MASLOW_SYNC_APP_ID }}
+          private-key: ${{ secrets.MASLOW_SYNC_APP_KEY }}
       - name: Fetch upstream
         run: |
           git remote add upstream "$UPSTREAM_URL"
           git fetch --no-tags upstream +refs/heads/quattro:refs/remotes/upstream/quattro
           git fetch --no-tags origin +refs/heads/quattro:refs/remotes/origin/quattro +refs/heads/maslow:refs/remotes/origin/maslow
+      - name: Require upstream workflows to be blocked or disabled
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.MASLOW_SYNC_TOKEN }}
+        run: python3 .github/scripts/upstream_sync.py check-actions --repo "$GITHUB_REPOSITORY"
       - name: Create or update the sync PR
         # In a dry run origin/quattro was not moved, so read upstream directly.
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.MASLOW_SYNC_TOKEN || github.token }}
+          MASLOW_PUSH_TOKEN: ${{ steps.app.outputs.token || secrets.MASLOW_SYNC_TOKEN || github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Pushes made with the built-in token do not start other workflows, so
+          # start the required checks explicitly in that case.
+          MASLOW_SYNC_DISPATCH_CI: ${{ steps.app.outputs.token == '' && secrets.MASLOW_SYNC_TOKEN == '' && 'maslow.yml' || '' }}
         run: |
           upstream_ref=origin/quattro
           [[ -n $DRY_RUN_FLAG ]] && upstream_ref=upstream/quattro
@@ -139,9 +178,6 @@ jobs:
       issues: write
       checks: read
       statuses: read
-    env:
-      GH_TOKEN: ${{ secrets.MASLOW_SYNC_TOKEN || github.token }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     steps:
       # Runs the script from main. The PR branch is only read as git data and is
       # never checked out or executed.
@@ -149,10 +185,25 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-      - name: Fetch mirror
-        run: git fetch --no-tags origin +refs/heads/quattro:refs/remotes/origin/quattro
-      - name: Evaluate
+          persist-credentials: false
+      - name: Mint the bot's GitHub App token
+        id: app
+        if: vars.MASLOW_SYNC_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.MASLOW_SYNC_APP_ID }}
+          private-key: ${{ secrets.MASLOW_SYNC_APP_KEY }}
+      - name: Fetch mirror and maslow
+        run: git fetch --no-tags origin +refs/heads/quattro:refs/remotes/origin/quattro +refs/heads/maslow:refs/remotes/origin/maslow
+      - name: Require upstream workflows to be blocked or disabled
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.MASLOW_SYNC_TOKEN }}
+        run: python3 .github/scripts/upstream_sync.py check-actions --repo "$GITHUB_REPOSITORY" --refs origin/quattro,origin/maslow,origin/main
+      - name: Evaluate (merges into maslow only when every gate passes)
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.MASLOW_SYNC_TOKEN || github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           python3 .github/scripts/upstream_sync.py $DRY_RUN_FLAG evaluate \
