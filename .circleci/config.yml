@@ -45,7 +45,7 @@ jobs:
               git openssh gawk bc diffutils desktop-file-utils file findutils \
               fontconfig ttf-jetbrains-mono glib2 imagemagick iproute2 jq \
               libxkbcommon lua moreutils nodejs procps-ng python ripgrep rsync \
-              util-linux which \
+              sudo util-linux which \
               uv portaudio libsndfile
       - checkout
       - run:
