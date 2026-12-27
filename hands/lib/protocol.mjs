@@ -167,8 +167,14 @@ export const DATA_TIERS = freeze(['paid', 'free', 'unknown',
 /** Data tiers that may see ERP pages (floor.providerAllowed, the split provider). */
 export const ERP_DATA_TIERS = freeze(['paid', 'local']);
 
-/** Brain-router audiences (decisions.md: public by default, staff = signed-in operator). */
-export const AUDIENCES = freeze(['public', 'staff']);
+/**
+ * Brain-router audiences (decisions.md: public by default, staff = signed-in operator). `owner`
+ * (2026-12-26): the desktop profile's own person, what a desktop boots into; it may use a
+ * subscription brain with no sign-in timer. The kiosk flag always means public (or staff).
+ */
+export const AUDIENCES = freeze(['public', 'staff', 'owner']);
+/** Audiences the `audience` op may ask for: owner is never asked for, it follows the profile. */
+export const REQUEST_AUDIENCES = freeze(['public', 'staff']);
 
 /** Secret Service `application` for every provider key (shared with Voice). */
 export const KEYRING_APPLICATION = 'maslow-voice';
@@ -358,6 +364,15 @@ export const QUESTION_FIXED_OPTIONS = freeze(['Yes', 'No', 'Cancel']);
 export const QUESTION_TITLES = Object.freeze({ page: 'Which one do you mean?', fixed: 'Please choose an answer.' });
 /** A subscription brain needs this much MemAvailable (§13). */
 export const SUBSCRIPTION_MIN_AVAIL_MB = 2048;
+/** `--effort` values claude-code takes (`claude --help`, 2.1.304); the owner's runs default to low (evals 2026-12-26). */
+export const CLAUDE_EFFORTS = freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+export const CLAUDE_EFFORT_DEFAULT = 'low';
+/**
+ * Model ids the subscription CLIs serve today (evals 2026-12-26; config/model-catalog.json lists
+ * them for Hub). Settings take any MODEL_RE id for these brains, so a newer one needs no release.
+ */
+export const CLAUDE_CODE_MODELS = freeze(['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'sonnet', 'opus', 'haiku']);
+export const CODEX_MODELS = freeze(['gpt-6-luna', 'gpt-5.6-terra']);
 /**
  * WAVE1 §3.3: an overlay answer, pause or resume that arrives while Hands injects input, or this
  * long after it, is refused, so an injected click can never count as a finger.
@@ -612,7 +627,7 @@ const BODY = {
     return clean({ forget });
   },
   audience(o) {
-    const audience = oneOf(o, 'audience', AUDIENCES, { required: true });
+    const audience = oneOf(o, 'audience', REQUEST_AUDIENCES, { required: true });
     const out = clean({
       audience,
       operator: str(o, 'operator', 60, { min: 1 }),

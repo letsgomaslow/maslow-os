@@ -10,6 +10,7 @@
 // Pure: no file, network or clock access other than `ctx.clock.now()`.
 
 import { safeText } from '../log.mjs';
+import { AUDIENCES } from '../protocol.mjs';
 import { pageModel } from '../risk/rules-odoo.mjs';
 
 const STR_MAX = 200;
@@ -167,7 +168,7 @@ export function factsFor(action, ctx = {}) {
   set('erpModel', str(erpModel ?? undefined, 80));
 
   // Who and how
-  set('audience', c.audience === 'staff' || c.audience === 'public' ? c.audience : undefined);
+  set('audience', AUDIENCES.includes(c.audience) ? c.audience : undefined);
   set('preset', str(typeof c.preset === 'string' ? c.preset : c.preset?.id, 40));
   set('accessMode', str(c.accessMode ?? (typeof c.preset === 'object' ? c.preset?.access : undefined), 40));
   set('profile', str(c.profile ?? c.settings?.profile, 20));

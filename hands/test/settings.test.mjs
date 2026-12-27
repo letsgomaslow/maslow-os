@@ -309,3 +309,72 @@ test('originAllowed and the floor treat every loopback name as local', () => {
   }
   assert.equal(originAllowed('http://127.0.0.5:9222/', { ...s, allowedSites: [{ origin: 'http://127.0.0.5:9222', label: 'x' }] }, { cdpPort: 9222 }), false);
 });
+
+// ---------------------------------------------------------------- owner 2026-12-26: desktop brains, model ids, backup
+
+test('defaults per profile: a kiosk keeps OpenRouter; a desktop gets Sonnet 5.6 on Claude Code plus the Terra backup', () => {
+  const k = defaults({ packaged: false });
+  assert.deepEqual(k.provider, { name: 'openrouter', model: 'anthropic/claude-haiku-5.5', dataTier: 'paid' });
+  assert.equal('backupProvider' in k, false, 'a kiosk file is unchanged');
+  assert.equal('profile' in k, false);
+  assert.deepEqual(defaults({ packaged: false, profile: 'kiosk' }), k);
+  const d = defaults({ packaged: false, profile: 'desktop' });
+  assert.deepEqual(d.provider, { name: 'claude-code', model: 'claude-sonnet-5-6', effort: 'low' });
+  assert.deepEqual(d.backupProvider, { name: 'openrouter', model: 'openai/gpt-6.1-terra', dataTier: 'paid' });
+  assert.equal(d.profile, 'desktop');
+  assert.equal(d.mode, 'do');
+  assert.deepEqual(d.allowedSites, []);
+  const v = validate(d);
+  assert.equal(v.ok, true, JSON.stringify(v.errors));
+});
+
+test('a subscription provider is a desktop\'s only; the backup is never one; effort is claude-code only', () => {
+  const desk = (over) => good({ profile: 'desktop', allowedSites: [], ...over });
+  assert.match(validate(good({ provider: { name: 'claude-code', model: 'sonnet' } })).error, /provider: subscription brain in public use/);
+  assert.equal(validate(desk({ provider: { name: 'claude-code', model: 'sonnet' } })).ok, true);
+  assert.equal(validate(desk({ provider: { name: 'codex', model: '' } })).ok, true);
+  assert.match(validate(desk({ backupProvider: { name: 'codex', model: '' } })).error, /backupProvider: subscription brain/);
+  assert.equal(validate(good({ backupProvider: null })).ok, true);
+  assert.equal(validate(good({ backupProvider: { name: 'openrouter', model: 'openai/gpt-6.1-terra', dataTier: 'paid' } })).ok, true);
+  assert.match(validate(good({ backupProvider: { name: 'nope', model: 'x' } })).error, /backupProvider/);
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    assert.equal(validate(desk({ provider: { name: 'claude-code', model: 'claude-sonnet-5-6', effort } })).ok, true, effort);
+  }
+  assert.match(validate(desk({ provider: { name: 'claude-code', model: '', effort: 'turbo' } })).error, /provider.effort: one of/);
+  assert.match(validate(desk({ provider: { name: 'codex', model: '', effort: 'low' } })).error, /only for a Claude Code brain/);
+  assert.match(validate(good({ provider: { name: 'openrouter', model: 'openai/gpt-6.1-terra', effort: 'low' } })).error, /only for a Claude Code brain/);
+});
+
+test('Claude Code and Codex model ids validate (protocol lists them); malformed ones do not', async () => {
+  const { CLAUDE_CODE_MODELS, CODEX_MODELS } = await import('../lib/protocol.mjs');
+  assert.deepEqual([...CLAUDE_CODE_MODELS], ['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'sonnet', 'opus', 'haiku']);
+  assert.deepEqual([...CODEX_MODELS], ['gpt-6-luna', 'gpt-5.6-terra']);
+  const desk = (p) => good({ profile: 'desktop', allowedSites: [], provider: p });
+  for (const model of CLAUDE_CODE_MODELS) {
+    assert.equal(validate(desk({ name: 'claude-code', model })).ok, true, model);
+    assert.equal(validate(good({ staffProvider: { name: 'claude-code', model } })).ok, true, model);
+  }
+  for (const model of CODEX_MODELS) assert.equal(validate(desk({ name: 'codex', model })).ok, true, model);
+  for (const model of ['Sonnet', 'claude sonnet', 'x;rm -rf', 'claude-sonnet-5-6[1m]']) {
+    assert.match(validate(desk({ name: 'claude-code', model })).error, /provider.model: malformed/, model);
+  }
+});
+
+test('settings files written before the owner change still load', () => {
+  // a kiosk's file, a laptop's desktop file from Hub (desktop_defaults), and one with a staff brain
+  const files = [
+    good(),
+    good({ profile: 'desktop', allowedSites: [], access: { bootMode: 'full_desktop' } }),
+    good({ staffProvider: { name: 'claude-code', model: 'haiku', dataTier: 'paid' } }),
+    good({ staffProvider: { name: 'codex', model: '' } }),
+  ];
+  for (const f of files) assert.equal(validate(f).ok, true, JSON.stringify(validate(f).errors));
+});
+
+test('providerFor: public use never names a subscription brain when a backup is set; owner names the provider', () => {
+  const s = defaults({ packaged: false, profile: 'desktop' });
+  assert.equal(providerFor(s, 'owner').name, 'claude-code');
+  assert.equal(providerFor(s, 'public').model, 'openai/gpt-6.1-terra');
+  assert.equal(providerFor({ ...s, backupProvider: null }, 'public').name, 'claude-code', 'no backup: the router refuses it');
+  assert.equal(providerFor(good(), 'public').name, 'openrouter');
+});

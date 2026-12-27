@@ -2,7 +2,7 @@
 // (WAVE1-FULL-PRODUCT.md §2.2, §2.4).
 //
 // Floor: images go only to a `dataTier:"paid"` API brain or to a subscription
-// brain in the staff audience, never to `free` or `unknown`, never to Gemini.
+// brain in the staff or owner audience, never to `free` or `unknown`, never to Gemini.
 // ERP pixels never leave the machine. The integrator also ANDs
 // `settings.perception.images`.
 
@@ -36,7 +36,7 @@ export function clampMaxEdge(v) {
  * Whether this run's brain may receive a screenshot now.
  * @param {{brainRow?: {name:string, model?:string, dataTier?:string}|null,
  *          providerCaps?: {images?: boolean}|null,
- *          audience?: 'public'|'staff', tainted?: boolean, erpTarget?: boolean}} ctx
+ *          audience?: 'public'|'staff'|'owner', tainted?: boolean, erpTarget?: boolean}} ctx
  * @returns {{ok:true}|{ok:false, reason:string}}
  */
 export function imagesAllowed({ brainRow, providerCaps, audience, tainted = false, erpTarget = false } = {}) {
@@ -49,7 +49,7 @@ export function imagesAllowed({ brainRow, providerCaps, audience, tainted = fals
   if (providerCaps?.images === false) return no('no_vision');
   if (info.billing === 'none') return { ok: true }; // scripted: replays locally, nothing leaves
   if (info.billing === 'subscription') {
-    if (audience !== 'staff') return no('not_staff');
+    if (audience !== 'staff' && audience !== 'owner') return no('not_staff');
     // The vendor CLI must be shown to pass MCP image content (laptop check, §9).
     if (providerCaps?.images !== true) return no('no_vision');
     return { ok: true };

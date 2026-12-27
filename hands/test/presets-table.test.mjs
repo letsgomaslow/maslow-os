@@ -325,6 +325,11 @@ test('presetBrainSlot', () => {
   assert.equal(presetBrainSlot(presetById('desktop', 'desktop'), { audience: 'public' }), 'public');
   assert.equal(presetBrainSlot(null, { audience: 'staff', staff: true }), 'public');
   assert.equal(presetBrainSlot({ brains: 'root' }, { audience: 'staff', staff: true }), 'public');
+  // owner 2026-12-26: the owner's brain for every preset but a public one
+  assert.equal(presetBrainSlot(presetById('desktop', 'desktop'), { audience: 'owner' }), 'owner');
+  assert.equal(presetBrainSlot(presetById('open', 'desktop'), { audience: 'owner' }), 'owner');
+  assert.equal(presetBrainSlot(presetById('browser', 'desktop'), { audience: 'owner' }), 'owner');
+  assert.equal(presetBrainSlot(presetById('lockdown', 'desktop'), { audience: 'owner' }), 'public');
 });
 
 test('review wave 2 #5: Lock down now works from a preset with a workspace or app list', () => {

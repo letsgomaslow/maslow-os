@@ -127,7 +127,7 @@ uses the allowlist fields marked `redact_on_screen:true` (connectors/odoo-policy
  *  `pinnedOrigin` is the ERP origin once the run is tainted. */
 /** @typedef {{mode:'guide'|'do'|'dry_run', settings:Settings, appRules:object|null,
  *             tainted:boolean, pinnedOrigin:string, erp:boolean,
- *             cdpPort?:number|null, audience?:'public'|'staff', backUrl?:string|null,
+ *             cdpPort?:number|null, audience?:'public'|'staff'|'owner', backUrl?:string|null,
  *             brain?:{name:string, model?:string, dataTier?:string}|null}} RiskContext */
 
 /** netgate.check result */
@@ -209,9 +209,9 @@ The confirm `nonce` never appears in run events, only in the overlay's `ui.card`
 | `kill` | `{reason?}` |
 | `status`, `reload`, `check_provider` | `{}` |
 | `ui` | reserved, passed through |
-| `audience` | `{audience:'public'}` or `{audience:'staff', operator (≤60), provider}` — Hub only, after the terms check |
+| `audience` | `{audience:'public'}` or `{audience:'staff', operator (≤60), provider}` — Hub only, after the terms check. `owner` is never asked for: the desktop profile (no kiosk flag) is in it whenever no staff session is on, and `public` ends a staff session back into it (2026-12-26) |
 | `listen` | `{action:'start'\|'stop'\|'cancel'}` — the overlay's ui connection only (else `NOT_OVERLAY`), and only while `speech.enabled` on the desktop profile without the Omarchy kiosk flag (else `NOT_ALLOWED`). Push-to-talk: `stop` replies `{state:'transcribing'}` at once; the transcript starts a run `by:'voice'` in the settings' mode, or steers the running one `by:'voice'`. A `start` claiming `by:'voice'` over the socket must come from the Voice daemon peer (HUB-PLAN-2026-12-24 Phase 4.3). |
-| `sign_in_env` | `{}` — Hub only (peer argv names `maslow-handsctl`/`maslow-hubctl`), staff audience with a subscription brain. Result `{cwd, env, argv}`: `argv` is the vendor CLI's own sign-in (`claude auth login --claudeai`, `codex login --device-auth`) or null when the CLI is missing. Else `NOT_ALLOWED`. |
+| `sign_in_env` | `{}` — Hub only (peer argv names `maslow-handsctl`/`maslow-hubctl`), staff audience with a subscription brain, or the owner audience whose `provider` is one (the owner's operator dir is made then). Result `{cwd, env, argv}`: `argv` is the vendor CLI's own sign-in (`claude auth login --claudeai`, `codex login --device-auth`) or null when the CLI is missing. Else `NOT_ALLOWED`. |
 
 Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message}, id?}`.
 
@@ -221,8 +221,12 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
 /** settings.json (§4.1). Written only by Hub. */
 /** @typedef {{schemaVersion:1, enabled:boolean, mode:'guide'|'do'|'dry_run',
  *             allowedSites:{origin:string, label:string}[],
- *             provider:{name:string, model:string, dataTier:'paid'|'free'|'unknown'},       // public brain, API only
+ *             provider:{name:string, model:string, dataTier:'paid'|'free'|'unknown'},       // public brain, API only;
+ *                 // on profile 'desktop' the owner's, which may be a subscription brain (claude-code: + effort?)
  *             staffProvider?:{name:string, model:string, dataTier:'paid'|'free'|'unknown'}|null, // may be a subscription brain
+ *             // 2026-12-26: an API brain for a run the owner's subscription cannot take (terms, memory,
+ *             // sign-in) and for public use when `provider` is a subscription brain; never a subscription one
+ *             backupProvider?:{name:string, model:string, dataTier:'paid'|'free'|'unknown'}|null,
  *             // dataTier: only 'paid' sees ERP data. Hub writes it; openrouter is 'paid' (ZDR enforced
  *             // by the adapter), NYC's gemini key is 'free' (decisions.md).
  *             confirmByVoice:string[],
@@ -238,11 +242,15 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
  *             state:'idle'|'working'|'waiting'|'paused'|'killed'|'disabled'|'error',
  *             startedAt:string, updatedAt:string,
  *             settingsRevision:number|null, settingsError:string|null,
- *             audience:'public'|'staff', operator:string|null,
+ *             audience:'public'|'staff'|'owner', operator:string|null,
  *             browser:{state:'connected'|'no_cdp'|'not_running', reason?:string, origin?:string},
- *             provider:{name:string, model:string, state:string, checkedAt:string|null},
+ *             provider:{name:string, model:string, state:string, checkedAt:string|null,
+ *                       // owner: the latest run took the backup brain (router.mjs FALLBACK_REASONS)
+ *                       fallback?:{to:string, model:string, reason:string, at:string}},
  *             run:{id:string, source:string, mode:string, step:number,
- *                  awaiting:'confirm'|'question'|'touch'|null, summary:string|null}|null,
+ *                  awaiting:'confirm'|'question'|'touch'|null, summary:string|null,
+ *                  // this run fell back; its run events carry the same as a `state` event's `brain`
+ *                  brain?:{from:string, to:string, model:string, reason:string, fallback:true}}|null,
  *             // HUB-PLAN-2026-12-24 Phase 4: push-to-talk. heard ≤300 chars; error a short code
  *             // (no_key, keyring_locked, no_mic, too_short, stt_failed, no_speech, start_refused)
  *             speech:{enabled:boolean, state:'idle'|'listening'|'transcribing'|'speaking'|'error',

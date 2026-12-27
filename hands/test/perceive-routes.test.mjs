@@ -121,6 +121,10 @@ test('imagesAllowed: floor tiers per brain', () => {
   assert.deepEqual(imagesAllowed({ brainRow: row('claude-code'), providerCaps: { images: true }, audience: 'public' }), { ok: false, reason: 'not_staff' });
   assert.deepEqual(imagesAllowed({ brainRow: row('codex'), audience: 'staff' }), { ok: false, reason: 'no_vision' });
   assert.deepEqual(imagesAllowed({ brainRow: row('claude-code'), providerCaps: { images: true }, audience: 'staff', tainted: true }), ok);
+  // owner 2026-12-26: a desktop's own person, same as staff
+  assert.deepEqual(imagesAllowed({ brainRow: row('claude-code'), providerCaps: { images: true }, audience: 'owner' }), ok);
+  assert.deepEqual(imagesAllowed({ brainRow: row('codex'), audience: 'owner' }), { ok: false, reason: 'no_vision' });
+  assert.deepEqual(imagesAllowed({ brainRow: row('claude-code'), providerCaps: { images: true }, audience: 'owner', erpTarget: true }), { ok: false, reason: 'erp_target' });
   // ERP never leaves the machine, whatever the brain
   assert.deepEqual(imagesAllowed({ brainRow: row('claude-api', 'paid'), erpTarget: true }), { ok: false, reason: 'erp_target' });
   assert.deepEqual(imagesAllowed({ brainRow: null }), { ok: false, reason: 'no_brain' });

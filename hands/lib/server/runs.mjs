@@ -104,6 +104,8 @@ const AUDIT_KINDS = new Set([...PIXEL_KINDS, 'focus_window', 'tool']);
 export const FINISHED_REPLAY_MS = 10_000;
 /** The `blocked` line when Hands dismisses a page's alert/confirm dialog. */
 const DIALOG_SAY = 'I closed a pop-up on the page.';
+/** A fallback run's spoken line (owner 2026-12-26): the plan's brain could not start, the backup works. */
+const FALLBACK_SAY = 'Using the backup brain for this one.';
 const sayFor = (code) => say[code] ?? 'I had to stop.';
 /** How a NOT_ALLOWED peer check names the program it expected (final judge F4). */
 const PEER_NAMES = Object.freeze({ voice: 'Voice', hub: 'Hub', cli: 'the Hands CLI' });
@@ -560,7 +562,8 @@ export class RunManager {
   #audience(run) {
     let audience = 'public';
     try {
-      audience = this.d.router.state().audience === 'staff' ? 'staff' : 'public';
+      const a = this.d.router.state().audience;
+      audience = a === 'staff' || a === 'owner' ? a : 'public';
     } catch { /* public */ }
     return run?.preset ? presetBrainSlot(run.preset, { audience, staff: audience === 'staff' }) : audience;
   }
@@ -706,6 +709,7 @@ export class RunManager {
         summary: run.lastCategory ? CATEGORY_LABELS[run.lastCategory] ?? null : null,
         ...(run.preset ? { preset: run.preset.id } : {}),
         ...(run.replay ? { memory: (({ replayed, healed }) => ({ replayed, healed }))(run.replay.stats()) } : {}),
+        ...(run.brainFallback ? { brain: { ...run.brainFallback, fallback: true } } : {}),
       } : null,
     };
   }
@@ -770,6 +774,7 @@ export class RunManager {
       // wave 3 §3.5: a split brain stays off unless the run is known not to start on the ERP
       provider = await this.d.router.providerForRun({ slot: run.audience, erpTarget: this.#startsOnErp(run) });
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
+      this.#noteFallback(run, provider);
       await this.#wideSetup(run, provider);
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
       const brain = this.#memorySetup(run, goal, provider);
@@ -810,6 +815,25 @@ export class RunManager {
       } catch { /* best effort */ }
     }
     this.#finish(run, result);
+  }
+
+  /**
+   * Owner 2026-12-26: the owner's subscription brain could not take this run (router.mjs
+   * FALLBACK_REASONS) and the backup brain does. The run's gates judge the backup's row from now
+   * on, and a `state` event (and status run.brain) says which brain and why.
+   */
+  #noteFallback(run, provider) {
+    const fb = provider?.fallback;
+    if (!fb || typeof fb !== 'object') return;
+    run.brainRow = provider.row ?? null;
+    run.brainFallback = { from: safeText(fb.from, 20), to: safeText(fb.to, 20), model: safeText(fb.model ?? '', 128), reason: safeText(fb.reason, 30) };
+    this.#event(run, { type: 'state', state: 'working', brain: { ...run.brainFallback, fallback: true }, say: FALLBACK_SAY });
+    this.#statusUpdate();
+  }
+
+  /** The settings row of the brain this run uses: the fallback's when it fell back, else the router's. */
+  #brainRow(run, settings) {
+    return run.brainRow ?? this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(settings, run.audience);
   }
 
   /** Wave 1 run setup (WAVE1 §2.4, §4.6, §5): vision caps, budgets, knowledge, outside tools, hints, ui. */
@@ -967,7 +991,7 @@ export class RunManager {
     const s = this.d.loadSettings().settings;
     if (!wideSettings(s).perception.images) return { ok: false, reason: 'images_off' };
     const audience = this.#audience(run);
-    const brainRow = this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(s, run.audience);
+    const brainRow = this.#brainRow(run, s);
     const b = run.browser;
     let erpTarget = false;
     try {
@@ -1079,7 +1103,7 @@ export class RunManager {
       return { ...s.settings, enabled: s.enabled && !s.error && !this.killed };
     };
     // The settings row of the brain that runs: the ERP tier gate must judge that one (§13).
-    const brainRow = (settings) => this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(settings, run.audience);
+    const brainRow = (settings) => this.#brainRow(run, settings);
     let lastSnap = null;
     const grants = this.d.grants ?? null;
     // WAVE1 §4.1: allowed sites in the demo Chrome in `browser` mode need no app card, as today.

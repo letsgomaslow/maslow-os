@@ -463,12 +463,14 @@ export function presetAllowsStart({ mode, source } = {}, preset) {
 
 /**
  * Brain slot for a run: `public` always public; `staff` the staff brain only in a staff session
- * with the staff audience; `any` follows the audience (a desktop's own person).
+ * with the staff audience; `any` follows the audience (a desktop's own person). The owner
+ * audience (a desktop, 2026-12-26) keeps the owner's brain for every preset but a `public` one.
  * @param {Preset} preset
- * @param {{audience?:'public'|'staff', staff?:boolean}} o
- * @returns {'public'|'staff'}
+ * @param {{audience?:'public'|'staff'|'owner', staff?:boolean}} o
+ * @returns {'public'|'staff'|'owner'}
  */
 export function presetBrainSlot(preset, { audience = 'public', staff = false } = {}) {
+  if (audience === 'owner') return preset?.brains === 'public' ? 'public' : 'owner';
   if (audience !== 'staff') return 'public';
   if (preset?.brains === 'any') return 'staff';
   if (preset?.brains === 'staff' && staff === true) return 'staff';

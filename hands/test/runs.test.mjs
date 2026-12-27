@@ -772,3 +772,38 @@ test('do: a stop during the glide wait never acts', async () => {
   await ended(h);
   assert.equal(h.rec.acts.length, 0);
 });
+
+test('owner fallback (2026-12-26): the run says which brain took over and why; the gates judge the backup row', async () => {
+  const h = harness({ calls: [call('click', { i: 4, say: 'Opening Other Info' }), call('done', { say: 'Here it is' })] });
+  const asked = [];
+  const backup = { name: 'openrouter', model: 'openai/gpt-6.1-terra', dataTier: 'paid' };
+  h.m.d.router = {
+    providerForRun: async (o) => {
+      asked.push(o);
+      const p = createScriptedProvider({ calls: [call('click', { i: 4, say: 'Opening Other Info' }), call('done', { say: 'Here it is' })] });
+      return { ...p, fallback: { from: 'claude-code', to: 'openrouter', model: backup.model, reason: 'not_signed_in' }, row: backup };
+    },
+    // the configured row is the subscription brain: a run that fell back must not be judged by it
+    runSettings: () => ({ name: 'claude-code', model: 'claude-sonnet-5-6' }),
+    touch() {},
+    state: () => ({ audience: 'owner' }),
+  };
+  start(h.m);
+  await ended(h);
+  assert.equal(asked[0].slot, 'owner');
+  const st = h.events.sent.find((e) => e.type === 'state' && e.brain);
+  assert.deepEqual(st.brain, { from: 'claude-code', to: 'openrouter', model: 'openai/gpt-6.1-terra', reason: 'not_signed_in', fallback: true });
+  assert.equal(st.state, 'working');
+  assert.match(st.say, /backup brain/);
+  assert.ok(h.rec.status.some((s) => s.run?.brain?.reason === 'not_signed_in'), 'status.run.brain says so too');
+  assert.equal(lastEvent(h, 'done').say, 'Here it is');
+  // the ERP write was judged by the paid backup row, not the subscription one
+  assert.equal(h.rec.acts.length, 1);
+});
+
+test('no fallback: no brain field on any event', async () => {
+  const h = harness({ calls: [call('done', { say: 'ok' })] });
+  start(h.m);
+  await ended(h);
+  assert.ok(!h.events.sent.some((e) => e.brain));
+});

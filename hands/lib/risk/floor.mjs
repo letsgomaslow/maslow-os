@@ -103,7 +103,7 @@ export function erpTierOk(tier) {
 
 /**
  * Who may receive a screenshot (WAVE1 §2.4 floor): a `paid` API brain, a `local` brain (wave 3; the
- * image stays on the machine), or a subscription brain for the staff audience; never
+ * image stays on the machine), or a subscription brain for the staff or owner audience; never
  * `free`/`unknown`, never Gemini; ERP pixels are never sent to any brain.
  * perceive/policy.mjs imagesAllowed() is the full check (it also needs the model's vision caps).
  * @param {{name?:string, dataTier?:string}|null} brain
@@ -113,7 +113,7 @@ export function imageTierAllowed(brain, { audience = 'public', erpTarget = false
   const info = PROVIDER_INFO[brain?.name];
   if (!info || erpTarget || brain.name === 'gemini') return false;
   if (info.billing === 'none') return true;
-  if (info.billing === 'subscription') return audience === 'staff';
+  if (info.billing === 'subscription') return audience === 'staff' || audience === 'owner';
   if (info.billing === 'local') return brain.dataTier === 'local';
   return brain.dataTier === 'paid';
 }
@@ -240,16 +240,17 @@ export function originViolation(origin, { cdpPort = null } = {}) {
 }
 
 /**
- * Whether a brain may run for an audience. Subscription brains are staff only
- * (decisions.md rule 3); `scripted` only when `dev` (tests, eval, HANDS_DEV=1).
+ * Whether a brain may run for an audience. Subscription brains are for staff or the desktop's
+ * owner, never public (decisions.md rule 3; owner 2026-12-26); `scripted` only when `dev`
+ * (tests, eval, HANDS_DEV=1).
  * @param {string} provider
- * @param {'public'|'staff'} audience
+ * @param {'public'|'staff'|'owner'} audience
  * @param {{dev?: boolean}} [ctx]
  */
 export function providerAllowed(provider, audience, { dev = false } = {}) {
   const info = PROVIDER_INFO[provider];
   if (!info || !AUDIENCES.includes(audience)) return false;
-  if (info.billing === 'subscription') return audience === 'staff';
+  if (info.billing === 'subscription') return audience === 'staff' || audience === 'owner';
   if (info.billing === 'none') return dev;
   return true;
 }
@@ -257,9 +258,9 @@ export function providerAllowed(provider, audience, { dev = false } = {}) {
 /**
  * Every way `settings` would sit below the floor. Empty means it is at or
  * above the floor. Covers: mode, allowedSites (≤ 20, exact origins, no
- * duplicates, originViolation), confirmByVoice ⊆ VOICE_MAX, provider and
- * staffProvider (known names; the public `provider` never a subscription
- * brain), dataTier, and any `policy` override that would lower a category below
+ * duplicates, originViolation), confirmByVoice ⊆ VOICE_MAX, provider, staffProvider and
+ * backupProvider (known names; `provider` a subscription brain only on the desktop profile, where
+ * the owner uses it; `backupProvider` never one), dataTier, and any `policy` override that would lower a category below
  * FLOOR_LEVEL. Schema checks beyond the floor (labels, revision …) are
  * settings.mjs's job.
  * @param {object} settings
@@ -297,8 +298,11 @@ export function floorViolations(settings, ctx = {}) {
     if (publicOnly && PROVIDER_INFO[p.name].billing === 'subscription') v.push(`${key}: subscription brain in public use`);
     if (p.dataTier !== undefined && !DATA_TIERS.includes(p.dataTier)) v.push(`${key}.dataTier: unknown`);
   };
-  checkProvider('provider', settings.provider, true);
+  // owner 2026-12-26: a desktop's own brain may be its owner's subscription; a kiosk's stays public.
+  // While the kiosk flag exists the router never runs it in public use (it takes backupProvider).
+  checkProvider('provider', settings.provider, settings.profile !== 'desktop');
   checkProvider('staffProvider', settings.staffProvider, false);
+  checkProvider('backupProvider', settings.backupProvider, true);
 
   // wave 1 (WAVE1 §1.1, §2.2, §4.6): a kiosk always boots to the narrowest mode; images stay within
   // their size range; budgets never pass the caps. (access/modes.mjs and settings.mjs check the rest.)

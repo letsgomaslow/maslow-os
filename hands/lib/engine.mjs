@@ -691,13 +691,13 @@ export function createBrowserOpener({ env = process.env, loadSettings, launcher 
 
 /**
  * Provider factory for a dev engine: a staged dev script (if any) becomes a
- * scripted provider for a public, non-subscription run; otherwise the normal
+ * scripted provider for a public (or owner), non-subscription run; otherwise the normal
  * factory. Never used unless HANDS_DEV=1.
  * @param {{takeScript:() => null|Function[], create?:Function}} o
  */
 export function devScriptedProvider({ takeScript, create = defaultCreateProvider }) {
   return (ps, d = {}) => {
-    if (d.audience === 'public' && PROVIDER_INFO[ps?.name]?.billing !== 'subscription') {
+    if ((d.audience === 'public' || d.audience === 'owner') && PROVIDER_INFO[ps?.name]?.billing !== 'subscription') {
       const calls = takeScript();
       if (calls) return createScriptedProvider({ model: 'scripted', calls });
     }
@@ -1138,7 +1138,10 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       if (r?.name) step = { name: r.name, model: safeText(r.model ?? '', 128) };
     } catch { /* none */ }
     const lim = runs?.lastLimits ?? null;
-    return { name, model: p.model ?? '', ...providerState, ...(step ? { step } : {}), ...(lim ? { limits: limitsView(lim) } : {}) };
+    // owner 2026-12-26: the latest owner run took the backup brain, and why (gone once the plan runs again)
+    const fb = st.audience === 'owner' ? router.lastFallback?.() ?? null : null;
+    const fallback = fb ? { to: safeText(fb.to, 20), model: safeText(fb.model ?? '', 128), reason: safeText(fb.reason, 30), at: fb.at } : null;
+    return { name, model: p.model ?? '', ...providerState, ...(step ? { step } : {}), ...(lim ? { limits: limitsView(lim) } : {}), ...(fallback ? { fallback } : {}) };
   }
 
   async function checkProvider() {
@@ -1174,12 +1177,14 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
 
   /**
    * `sign_in_env` (decisions.md R1#15): Hub only, staff audience with a
-   * subscription brain. Returns where and how Hub runs the vendor CLI's own
-   * sign-in; Hands never sees what is typed there.
+   * subscription brain, or the owner audience (a desktop, 2026-12-26) whose brain is one.
+   * Returns where and how Hub runs the vendor CLI's own sign-in; Hands never sees what is typed there.
    */
   async function signInEnv(conn) {
     await requirePeer(conn, 'hub', 'Hub only');
-    if (router.state().audience !== 'staff') throw new HandsError('NOT_ALLOWED', 'no staff session');
+    const audience = router.state().audience;
+    if (audience !== 'staff' && audience !== 'owner') throw new HandsError('NOT_ALLOWED', 'no staff session');
+    if (audience === 'owner') await router.prepareOwner?.();
     const out = router.signInEnv?.() ?? null;
     if (!out) throw new HandsError('NOT_ALLOWED', 'no subscription sign-in for this session');
     return out;
@@ -1397,7 +1402,7 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
           (deps.sweepOperators ?? sweepOperators)({ env, keep: [] });
         } catch { /* nothing to clear */ }
       }
-      status.update({ ...runs.statusFields(), audience: 'public', operator: null, provider: providerStatus(), browser: browserState, speech: speech.view() });
+      status.update({ ...runs.statusFields(), audience: router.state().audience, operator: null, provider: providerStatus(), browser: browserState, speech: speech.view() });
       await refreshBrowser({ force: true }).catch(() => {});
       server = await serve({ path: socketPath(env), handle, log });
       log.info('engine listening');

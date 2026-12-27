@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, rmSync, readdirSync, statSync, existsSync, writ
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createRouter, termsFor, termsAccepted, memAvailableMb, SUBSCRIPTION_STAFF_ONLY } from '../lib/providers/router.mjs';
+import { createRouter, termsFor, termsAccepted, ownerTermsAccepted, memAvailableMb, SUBSCRIPTION_STAFF_ONLY, FALLBACK_REASONS } from '../lib/providers/router.mjs';
 import { createProvider } from '../lib/providers/index.mjs';
 import { STAFF_IDLE_S, STAFF_MAX_S } from '../lib/protocol.mjs';
 
@@ -383,4 +383,216 @@ test('wave 3 local brain: LOW_MEMORY below 6 GB available (NYC has about 3.7 GB)
     await p3.close();
   }
   s3.cleanup();
+});
+
+// ---------------------------------------------------------------- owner audience (2026-12-26)
+
+const OWNER_SETTINGS = {
+  profile: 'desktop',
+  provider: { name: 'claude-code', model: 'claude-sonnet-5-6', effort: 'low' },
+  backupProvider: { name: 'openrouter', model: 'openai/gpt-6.1-terra', dataTier: 'paid' },
+};
+
+/** A desktop router: `prof.v` is the live profile (the kiosk flag flips it), `checkState` what the CLI's check says. */
+function ownerSetup({ settings = OWNER_SETTINGS, terms = termsLine('Rakesh', 'claude-code'), mem = MEM_OK, checkState = 'ready' } = {}) {
+  const prof = { v: 'desktop' };
+  const checks = [];
+  const shutAll = [];
+  const made = [];
+  const createProvider = (ps, deps) => {
+    made.push({ name: ps?.name, model: ps?.model, audience: deps.audience, brain: deps.brain, subscription: deps.subscription });
+    const p = createProvider0(ps, deps);
+    if (!deps.brain) return p;
+    const model = ps.model;
+    return {
+      ...p,
+      async check() { checks.push(ps.name); return checkState; },
+      async next() { return { call: { name: 'done', args: { say: 'x' } }, usage: { inputTokens: 0, outputTokens: 0 }, finish: 'tool' }; },
+      async close() {},
+      async shutdown() { shutAll.push(model); },
+    };
+  };
+  const logs = [];
+  const s = setup({ settings, terms, mem, extra: { createProvider, profile: () => prof.v, log: (msg, f) => logs.push({ msg, ...f }) } });
+  return { ...s, prof, checks, shutAll, made, logs };
+}
+const createProvider0 = createProvider;
+
+test('owner: a desktop boots into owner; claude-code runs with no sign-in timer, one CLI in a fresh 0700 dir', async () => {
+  const s = ownerSetup();
+  await s.router.start();
+  assert.equal(s.router.state().audience, 'owner');
+  assert.equal(s.router.state().operator, null);
+  assert.equal(s.changes.at(-1).audience, 'owner');
+  assert.equal(s.opDirs().length, 0, 'the dir is made at the first subscription run');
+  const r1 = await s.router.providerForRun();
+  assert.equal(r1.name, 'claude-code');
+  assert.equal(r1.fallback, undefined);
+  const dirs = s.opDirs();
+  assert.equal(dirs.length, 1);
+  assert.equal(statSync(join(s.env.MASLOW_HANDS_RUNTIME_DIR, dirs[0])).mode & 0o777, 0o700);
+  assert.equal(s.made[0].audience, 'owner');
+  assert.equal(s.made[0].subscription.profile, 'desktop', 'the CLI gets the desktop preamble');
+  await r1.close();
+  const r2 = await s.router.providerForRun();
+  await r2.close();
+  assert.equal(s.made.length, 1, 'the CLI is reused across runs');
+  assert.deepEqual(s.checks, ['claude-code'], 'the sign-in is asked once, then trusted');
+  assert.equal(s.timer.fn, null, 'no idle or 4-hour sign-out for the owner');
+  assert.deepEqual(s.router.runSettings(), OWNER_SETTINGS.provider);
+  assert.equal(s.router.lastFallback(), null);
+  // a restart is a new engine: the old dir goes, the next run makes a new one
+  await s.router.start();
+  assert.deepEqual(s.shutAll, ['claude-sonnet-5-6']);
+  assert.equal(s.opDirs().length, 0);
+  (await s.router.providerForRun()).close();
+  assert.equal(s.opDirs().length, 1);
+  assert.notEqual(s.opDirs()[0], dirs[0], 'fresh per engine start');
+  await s.router.close();
+  assert.equal(s.opDirs().length, 0);
+  s.cleanup();
+});
+
+test('owner fallback: no terms, low memory or no sign-in → the backup brain takes the run and says why', async () => {
+  const cases = [
+    [{ terms: '' }, 'terms_not_accepted'],
+    [{ terms: termsLine('Rakesh', 'codex') }, 'terms_not_accepted'],
+    [{ mem: MEM_LOW }, 'low_memory'],
+    [{ checkState: 'not_signed_in' }, 'not_signed_in'],
+    [{ checkState: 'usage_limit' }, 'usage_limit'],
+  ];
+  for (const [o, reason] of cases) {
+    const s = ownerSetup(o);
+    await s.router.start();
+    const p = await s.router.providerForRun();
+    assert.equal(p.name, 'openrouter', reason);
+    assert.deepEqual(p.fallback, { from: 'claude-code', to: 'openrouter', model: 'openai/gpt-6.1-terra', reason });
+    assert.deepEqual(p.row, OWNER_SETTINGS.backupProvider);
+    assert.equal((await p.next({ history: [], tools: [] })).call.name, 'done');
+    assert.deepEqual(s.keyring.asked, [{ account: 'openrouter' }]);
+    await p.close();
+    assert.equal(s.router.lastFallback().reason, reason);
+    assert.ok(FALLBACK_REASONS.includes(reason));
+    assert.ok(s.logs.some((l) => l.msg === 'owner brain fell back for this run' && l.reason === reason));
+    if (reason === 'terms_not_accepted') assert.equal(s.opDirs().length, 0, 'no dir without terms');
+    if (reason === 'low_memory') assert.equal(s.made.filter((m) => m.brain).length, 0, 'no CLI below the memory floor');
+    s.cleanup();
+  }
+  // the status keeps the latest fallback until the plan takes a run again
+  const s = ownerSetup({ checkState: 'not_signed_in' });
+  await s.router.start();
+  await (await s.router.providerForRun()).close();
+  assert.ok(s.router.lastFallback());
+  s.cleanup();
+});
+
+test('owner fallback without a backup brain fails with the gate\'s own code', async () => {
+  const noBackup = { ...OWNER_SETTINGS, backupProvider: null };
+  const t = ownerSetup({ settings: noBackup, terms: '' });
+  await t.router.start();
+  await assert.rejects(t.router.providerForRun(), (e) => e.code === 'TERMS_NOT_ACCEPTED');
+  t.cleanup();
+  const m = ownerSetup({ settings: noBackup, mem: MEM_LOW });
+  await m.router.start();
+  await assert.rejects(m.router.providerForRun(), (e) => e.code === 'LOW_MEMORY');
+  m.cleanup();
+  // a subscription brain is never a backup
+  const sub = ownerSetup({ settings: { ...OWNER_SETTINGS, backupProvider: { name: 'codex', model: '' } }, terms: '' });
+  await sub.router.start();
+  await assert.rejects(sub.router.providerForRun(), (e) => e.code === 'TERMS_NOT_ACCEPTED');
+  sub.cleanup();
+});
+
+test('owner: an API brain runs as owner with no dir; a preset\'s public slot takes the public brain', async () => {
+  const s = ownerSetup({ settings: { profile: 'desktop', provider: { name: 'openrouter', model: 'openai/gpt-6.1-terra', dataTier: 'paid' } } });
+  await s.router.start();
+  const p = await s.router.providerForRun();
+  assert.equal(p.name, 'openrouter');
+  assert.equal(s.made[0].audience, 'owner');
+  await p.close();
+  assert.equal(s.opDirs().length, 0);
+  s.cleanup();
+
+  const o = ownerSetup();
+  await o.router.start();
+  const pub = await o.router.providerForRun({ slot: 'public' });
+  assert.equal(pub.name, 'openrouter', 'public slot: the backup, never the subscription');
+  assert.equal(pub.fallback, undefined);
+  assert.equal(o.made[0].audience, 'public');
+  await pub.close();
+  assert.deepEqual(o.router.runSettings({ slot: 'public' }), OWNER_SETTINGS.backupProvider);
+  o.cleanup();
+});
+
+test('kiosk flag: owner ends at once (CLI and dir gone), public use takes the backup or refuses as before', async () => {
+  const s = ownerSetup();
+  await s.router.start();
+  await (await s.router.providerForRun()).close();
+  assert.equal(s.opDirs().length, 1);
+  s.prof.v = 'kiosk';
+  assert.equal(s.router.state().audience, 'public');
+  for (let i = 0; i < 50 && s.opDirs().length; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(s.shutAll, ['claude-sonnet-5-6']);
+  assert.equal(s.opDirs().length, 0);
+  const p = await s.router.providerForRun();
+  assert.equal(p.name, 'openrouter');
+  assert.equal(p.fallback, undefined);
+  assert.equal(s.made.at(-1).audience, 'public');
+  await p.close();
+  assert.deepEqual(s.router.runSettings(), OWNER_SETTINGS.backupProvider);
+  // back to the desktop: owner again, a new dir at the next run
+  s.prof.v = 'desktop';
+  assert.equal(s.router.state().audience, 'owner');
+  s.cleanup();
+
+  const k = ownerSetup({ settings: { ...OWNER_SETTINGS, backupProvider: undefined } });
+  k.prof.v = 'kiosk';
+  await k.router.start();
+  await assert.rejects(k.router.providerForRun(), (e) => e.code === 'BRAIN_NOT_ALLOWED' && e.error === SUBSCRIPTION_STAFF_ONLY);
+  assert.equal(k.made.length, 0);
+  k.cleanup();
+});
+
+test('owner: staff can still sign in on a desktop, and sign-out returns to owner; owner sign-in env', async () => {
+  const s = ownerSetup({ terms: termsLine('Ana', 'claude-code') });
+  await s.router.start();
+  assert.equal(s.router.signInEnv(), null, 'no owner dir yet');
+  assert.equal(await s.router.prepareOwner(), true);
+  const dir = join(s.env.MASLOW_HANDS_RUNTIME_DIR, s.opDirs()[0]);
+  const env = s.router.signInEnv();
+  assert.equal(env.env.CLAUDE_CONFIG_DIR, join(dir, 'config'));
+  await (await s.router.providerForRun()).close();
+  assert.equal(s.made.at(-1).brain.dir, dir, 'the run uses the dir the owner signed in to');
+
+  await s.router.setAudience({ audience: 'staff', operator: 'Ana', provider: 'claude-code' });
+  assert.equal(s.router.state().audience, 'staff');
+  assert.deepEqual(s.shutAll, ['claude-sonnet-5-6'], "the owner's CLI stops while staff works");
+  assert.ok(existsSync(dir), "the owner's dir (and sign-in) stays");
+  await s.router.done();
+  assert.equal(s.router.state().audience, 'owner');
+  assert.deepEqual(s.changes.slice(-2).map((c) => c.audience), ['staff', 'owner']);
+  s.cleanup();
+});
+
+test('owner: a new model or brain in settings starts a new CLI in the same dir', async () => {
+  const settings = { ...OWNER_SETTINGS, provider: { ...OWNER_SETTINGS.provider } };
+  const s = ownerSetup({ settings });
+  await s.router.start();
+  await (await s.router.providerForRun()).close();
+  settings.provider.model = 'claude-opus-5-6';
+  await (await s.router.providerForRun()).close();
+  assert.deepEqual(s.made.map((m) => m.model), ['claude-sonnet-5-6', 'claude-opus-5-6']);
+  assert.deepEqual(s.shutAll, ['claude-sonnet-5-6']);
+  assert.equal(s.made[0].brain.dir, s.made[1].brain.dir);
+  s.cleanup();
+});
+
+test('ownerTermsAccepted: anyone\'s acceptance of the current terms for that brain', () => {
+  assert.equal(ownerTermsAccepted(termsLine('Rakesh', 'claude-code'), 'claude-code'), true);
+  assert.equal(ownerTermsAccepted(termsLine('owner', 'codex'), 'codex'), true);
+  assert.equal(ownerTermsAccepted(termsLine('Rakesh', 'codex'), 'claude-code'), false);
+  assert.equal(ownerTermsAccepted(JSON.stringify({ operator: 'x', brain: 'claude-code', termsVersion: 'old', termsUrlHash: termsFor('claude-code').termsUrlHash }), 'claude-code'), false);
+  assert.equal(ownerTermsAccepted(JSON.stringify({ brain: 'claude-code', ...termsFor('claude-code') }), 'claude-code'), false, 'an entry names who accepted');
+  assert.equal(ownerTermsAccepted('not json\n', 'claude-code'), false);
+  assert.equal(ownerTermsAccepted(termsLine('a', 'openrouter'), 'openrouter'), false);
 });

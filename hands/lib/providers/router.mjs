@@ -20,13 +20,24 @@
 //   `brainSplit.step`) when both pass providerAllowed for the audience and, for an
 //   ERP target, both are `paid` or `local`; otherwise the run uses the planner
 //   alone and one log line says why.
+// - `owner` (2026-12-26) is what the desktop profile has instead of public: the
+//   machine's own person, signed in to nothing here. `settings.provider` may be a
+//   subscription brain then, with no STAFF_IDLE_S / STAFF_MAX_S sign-out. The gates
+//   stay: a terms acceptance for that brain in brain-terms.jsonl (anyone's: one person
+//   per desktop), MemAvailable ≥ SUBSCRIPTION_MIN_AVAIL_MB when the CLI starts, and an
+//   operator dir the router made itself, fresh per engine start (start() sweeps it).
+//   When a gate fails, or the CLI is not signed in, that run takes
+//   `settings.backupProvider` (an API brain) and the provider says so (`fallback`).
+//   The profile is read live: while the kiosk flag exists the audience is public, the
+//   owner's CLI and dir are gone, and a subscription `provider` gives way to the backup.
 
 import { randomBytes, createHash } from 'node:crypto';
 import { join } from 'node:path';
 import {
   mkdir as fsMkdir, rm as fsRm, lstat as fsLstat, readdir as fsReaddir, readFile as fsReadFile,
 } from 'node:fs/promises';
-import { PROVIDER_INFO, PROVIDERS, AUDIENCES, STAFF_IDLE_S, STAFF_MAX_S, SUBSCRIPTION_MIN_AVAIL_MB } from '../protocol.mjs';
+import { PROVIDER_INFO, PROVIDERS, REQUEST_AUDIENCES, STAFF_IDLE_S, STAFF_MAX_S, SUBSCRIPTION_MIN_AVAIL_MB } from '../protocol.mjs';
+import { profileOf } from '../access/modes.mjs';
 import { runtimeDir, operatorDir, brainTermsPath } from '../paths.mjs';
 import { providerAllowed } from '../risk/floor.mjs';
 import { safeText, info as logInfo } from '../log.mjs';
@@ -82,6 +93,30 @@ export function termsAccepted(jsonl, operator, brain) {
   });
 }
 
+/**
+ * Owner audience (one person per desktop): an acceptance of the current terms for this brain by
+ * anyone counts. Hub's terms screen writes the operator it was given (the owner's name or `owner`).
+ * @param {string} jsonl
+ * @param {string} brain
+ */
+export function ownerTermsAccepted(jsonl, brain) {
+  const want = termsFor(brain);
+  if (!want) return false;
+  return String(jsonl).split('\n').some((line) => {
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    return typeof e?.operator === 'string' && e.operator !== '' && e.brain === brain
+      && e.termsVersion === want.termsVersion && e.termsUrlHash === want.termsUrlHash;
+  });
+}
+
+/** Why an owner's run took the backup brain (status and run events carry the word). */
+export const FALLBACK_REASONS = Object.freeze(['terms_not_accepted', 'low_memory', 'not_signed_in', 'usage_limit', 'unavailable']);
+
 /** MemAvailable in MB from /proc/meminfo text, or 0. */
 export function memAvailableMb(meminfo) {
   const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(String(meminfo));
@@ -89,7 +124,7 @@ export function memAvailableMb(meminfo) {
 }
 
 /**
- * @typedef {{audience:'public'|'staff', operator:string|null, provider:string|null, since:number}} RouterState
+ * @typedef {{audience:'public'|'staff'|'owner', operator:string|null, provider:string|null, since:number}} RouterState
  */
 
 /**
@@ -99,8 +134,10 @@ export function memAvailableMb(meminfo) {
  *                 fs?:{mkdir?:Function, rm?:Function, lstat?:Function, readdir?:Function, readFile?:Function},
  *                 readMeminfo?:() => Promise<string>, readTerms?:() => Promise<string>,
  *                 randomTag?:() => string, timers?:{setTimeout:Function, clearTimeout:Function},
- *                 subscription?:object, onChange?:(s:RouterState) => void, dev?:boolean, uid?:number}}} opts
+ *                 subscription?:object, onChange?:(s:RouterState) => void, dev?:boolean, uid?:number,
+ *                 profile?:() => 'kiosk'|'desktop'}}} opts
  *   `subscription` is passed to subscription brains as factory deps (spawn, execFile, bins … — fakes in tests).
+ *   `profile` defaults to access/modes.mjs profileOf(settings, env): the kiosk flag wins.
  */
 export function createRouter({ loadSettings, deps = {} }) {
   const create = deps.createProvider ?? defaultCreateProvider;
@@ -116,11 +153,25 @@ export function createRouter({ loadSettings, deps = {} }) {
   const onChange = deps.onChange ?? (() => {});
   const uid = deps.uid ?? process.getuid?.();
   const log = deps.log ?? ((msg, fields) => logInfo(msg, fields));
+  const profile = deps.profile ?? (() => profileOf(loadSettings(), env));
+  /** What the router returns to when no staff session is on: owner on a desktop, else public. */
+  const base = () => {
+    try {
+      return profile() === 'desktop' ? 'owner' : 'public';
+    } catch {
+      return 'public';
+    }
+  };
+  const baseState = () => ({ audience: base(), operator: null, provider: null, since: clock.now() });
 
   /** @type {RouterState} */
   let state = { audience: 'public', operator: null, provider: null, since: clock.now() };
   /** Staff session extras: operator dir and the long-lived subscription provider. */
   let staff = null; // {dir, ino, dev, provider:null|Provider}
+  /** Owner extras, made at the first subscription run: as staff, plus the row the CLI was started with. */
+  let owner = null; // {dir, ino, dev, provider:null|Provider, row:null|object, ready:boolean}
+  /** The last owner run that took the backup brain: {from, to, model, reason, at}, or null. */
+  let lastFallback = null;
   let busy = 0;
   let idleTimer = null;
   /** Why and when the last staff session ended, for Hub ("sign in again"). */
@@ -164,7 +215,7 @@ export function createRouter({ loadSettings, deps = {} }) {
 
   /** The operator dir is still the one created this session: same inode, a real dir, 0700, ours. */
   async function verifyDir(rec) {
-    if (!rec || staff !== rec) return false;
+    if (!rec || (staff !== rec && owner !== rec)) return false;
     try {
       const st = await fs.lstat(rec.dir);
       return st.isDirectory() && !st.isSymbolicLink() && st.ino === rec.ino && st.dev === rec.dev
@@ -186,18 +237,44 @@ export function createRouter({ loadSettings, deps = {} }) {
     await fs.rm(rec.dir, { recursive: true, force: true }).catch(() => {});
   }
 
+  /** The owner's CLI and dir go (kiosk flag, restart, shutdown). */
+  async function endOwner() {
+    const rec = owner;
+    owner = null;
+    if (!rec) return;
+    try {
+      await rec.provider?.shutdown?.();
+    } catch { /* best effort */ }
+    await fs.rm(rec.dir, { recursive: true, force: true }).catch(() => {});
+  }
+
   /**
-   * End the staff session (if any) and return to public.
+   * Outside a staff session, follow the profile: owner on a desktop, public while the kiosk flag
+   * exists. Leaving owner ends the owner's CLI at once (public use never keeps it).
+   */
+  function sync() {
+    if (state.audience === 'staff') return;
+    const b = base();
+    if (b !== 'owner' && owner) endOwner().catch(() => {});
+    if (state.audience === b) return;
+    state = baseState();
+    changed();
+  }
+
+  /**
+   * End the staff session (if any) and return to the profile's audience (public, or owner on a desktop).
    * @param {string} [reason]  'done' | 'idle' | 'public' | 'shutdown' | 'restart' …
    */
   async function signOut(reason = 'done') {
     if (idleTimer) timers.clearTimeout(idleTimer);
     idleTimer = null;
-    const wasStaff = state.audience === 'staff';
+    const was = state.audience;
     await endStaff();
-    if (wasStaff) lastSignOut = { reason, at: new Date(clock.now()).toISOString() };
-    state = { audience: 'public', operator: null, provider: null, since: clock.now() };
-    if (wasStaff) changed();
+    const next = baseState();
+    if (reason === 'restart' || reason === 'shutdown' || next.audience !== 'owner') await endOwner();
+    if (was === 'staff') lastSignOut = { reason, at: new Date(clock.now()).toISOString() };
+    state = next;
+    if (was !== state.audience) changed();
     return { ...state, reason };
   }
 
@@ -208,7 +285,7 @@ export function createRouter({ loadSettings, deps = {} }) {
    * @throws {ProviderError} BRAIN_NOT_ALLOWED, TERMS_NOT_ACCEPTED, LOW_MEMORY, PROVIDER_UNAVAILABLE
    */
   async function setAudience(req = {}) {
-    if (!AUDIENCES.includes(req.audience)) throw new ProviderError('bad_audience', 'INVALID_REQUEST');
+    if (!REQUEST_AUDIENCES.includes(req.audience)) throw new ProviderError('bad_audience', 'INVALID_REQUEST');
     if (req.audience === 'public') {
       await signOut('public');
       return { ...state };
@@ -221,6 +298,14 @@ export function createRouter({ loadSettings, deps = {} }) {
 
     // One person, one login: a new operator (or brain) ends the previous session first.
     if (state.audience === 'staff') await signOut('switch');
+    // A desktop's owner CLI stops while staff works (memory); its dir and sign-in stay for later.
+    if (owner?.provider) {
+      try {
+        await owner.provider.shutdown?.();
+      } catch { /* best effort */ }
+      owner.provider = null;
+      owner.ready = false;
+    }
 
     if (PROVIDER_INFO[name].billing === 'subscription') {
       if (!termsAccepted(await readTerms(), operator, name)) throw new ProviderError(name.replace(/-/g, '_'), 'TERMS_NOT_ACCEPTED');
@@ -235,6 +320,20 @@ export function createRouter({ loadSettings, deps = {} }) {
     armIdle();
     changed();
     return { ...state };
+  }
+
+  /** A usable backup row: an API (or local) brain, never a subscription one; else null. */
+  function backupRow(settings) {
+    const b = settings?.backupProvider;
+    const info = PROVIDER_INFO[b?.name];
+    return b && info && info.billing !== 'subscription' && info.billing !== 'none' ? b : null;
+  }
+
+  /** The public brain: `provider`, or `backupProvider` when `provider` is a subscription brain (a desktop's, kiosk flag on). */
+  function publicRow(settings) {
+    const ps = settings?.provider ?? null;
+    if (ps && PROVIDER_INFO[ps.name]?.billing === 'subscription') return backupRow(settings) ?? ps;
+    return ps;
   }
 
   /** Settings row for the staff brain: `staffProvider` when it names that brain. */
@@ -288,6 +387,66 @@ export function createRouter({ loadSettings, deps = {} }) {
     if (mem < LOCAL_MIN_AVAIL_MB) throw new ProviderError('low_memory', 'LOW_MEMORY');
   }
 
+  /** MemAvailable is below what a subscription CLI needs (unknown counts as low). */
+  async function memLow() {
+    try {
+      return memAvailableMb(await readMeminfo()) < SUBSCRIPTION_MIN_AVAIL_MB;
+    } catch {
+      return true;
+    }
+  }
+
+  /** The owner's operator dir, made now if there is none (fresh per engine start). */
+  async function ownerRec() {
+    if (owner && (await verifyDir(owner))) return owner;
+    await endOwner();
+    owner = { ...(await makeOperatorDir()), provider: null, row: null, ready: false };
+    return owner;
+  }
+
+  const sameRow = (a, b) => a?.name === b?.name && (a?.model ?? '') === (b?.model ?? '') && (a?.effort ?? '') === (b?.effort ?? '');
+
+  /**
+   * The owner's subscription brain for one run, or the reason it cannot start (a FALLBACK_REASONS word).
+   * @returns {Promise<{p:object}|{reason:string, code:string}>}
+   */
+  async function ownerSubscription(ps, common) {
+    if (!ownerTermsAccepted(await readTerms(), ps.name)) return { reason: 'terms_not_accepted', code: 'TERMS_NOT_ACCEPTED' };
+    let rec;
+    try {
+      rec = await ownerRec();
+    } catch {
+      return { reason: 'unavailable', code: 'PROVIDER_UNAVAILABLE' };
+    }
+    if (rec.provider && !sameRow(rec.row, ps)) {
+      // the owner picked another model or brain: a new CLI, same dir (and the same sign-in)
+      try {
+        await rec.provider.shutdown?.();
+      } catch { /* best effort */ }
+      rec.provider = null;
+      rec.ready = false;
+    }
+    if (!rec.provider) {
+      // the CLI starts only now, so memory is checked now
+      if (await memLow()) return { reason: 'low_memory', code: 'LOW_MEMORY' };
+      const brain = { dir: rec.dir, operator: 'owner', verify: () => verifyDir(rec) };
+      rec.provider = create(ps, { ...common, audience: 'owner', brain, subscription: { ...(deps.subscription ?? {}), profile: 'desktop' } });
+      rec.row = { ...ps };
+    }
+    if (!rec.ready) {
+      // a fresh dir has no sign-in until the owner runs the vendor's own (signInEnv); ask the CLI once
+      let st = 'ready';
+      try {
+        st = typeof rec.provider.check === 'function' ? await rec.provider.check() : 'ready';
+      } catch {
+        st = 'error';
+      }
+      if (FALLBACK_REASONS.includes(st)) return { reason: st, code: st === 'unavailable' ? 'PROVIDER_UNAVAILABLE' : 'PROVIDER' };
+      rec.ready = st === 'ready';
+    }
+    return { p: rec.provider };
+  }
+
   /**
    * The split plan for a run: `{ok:true, step}` or `{ok:false, reason}` (WAVE3.md §3.5).
    * `reason` is `off` when brainSplit is not enabled.
@@ -331,17 +490,40 @@ export function createRouter({ loadSettings, deps = {} }) {
    * @throws {ProviderError}
    */
   async function providerForRun({ slot, erpTarget = true } = {}) {
+    sync();
     const settings = loadSettings();
     const common = { keyring: deps.keyring, fetch: deps.fetch, clock: deps.clock, dev: deps.dev === true };
 
     // wave 2 (WAVE2.md §1.1 presetBrainSlot): a preset can hold a staff session to the public brain.
     if (state.audience === 'public' || slot === 'public') {
-      const ps = settings?.provider;
+      const ps = publicRow(settings);
       if (ps && PROVIDER_INFO[ps.name]?.billing === 'subscription') {
         throw new ProviderError(SUBSCRIPTION_STAFF_ONLY, 'BRAIN_NOT_ALLOWED');
       }
       if (ps?.name === 'local') await assertLocalMemory();
       return counted(await maybeSplit(create(ps, { ...common, audience: 'public' }), ps, 'public', erpTarget, common));
+    }
+
+    if (state.audience === 'owner') {
+      const ps = settings?.provider;
+      if (PROVIDER_INFO[ps?.name]?.billing !== 'subscription') {
+        if (ps?.name === 'local') await assertLocalMemory();
+        return counted(await maybeSplit(create(ps, { ...common, audience: 'owner' }), ps, 'owner', erpTarget, common));
+      }
+      const got = await ownerSubscription(ps, common);
+      if (got.p) {
+        lastFallback = null;
+        return maybeSplit(runView(got.p), ps, 'owner', erpTarget, common);
+      }
+      // the owner's plan cannot take this run: the backup brain does, and says so (never just fail)
+      const bk = backupRow(settings);
+      if (!bk) throw new ProviderError(got.reason === 'terms_not_accepted' ? ps.name.replace(/-/g, '_') : got.reason, got.code);
+      if (bk.name === 'local') await assertLocalMemory();
+      const fallback = { from: ps.name, to: bk.name, model: bk.model ?? '', reason: got.reason };
+      lastFallback = { ...fallback, at: new Date(clock.now()).toISOString() };
+      log('owner brain fell back for this run', { from: ps.name, to: bk.name, reason: got.reason });
+      const p = counted(await maybeSplit(create(bk, { ...common, audience: 'owner' }), bk, 'owner', erpTarget, common));
+      return { ...p, fallback, row: { ...bk } };
     }
 
     if (expired()) {
@@ -375,7 +557,10 @@ export function createRouter({ loadSettings, deps = {} }) {
 
   return {
     /** Current audience, operator and staff brain. */
-    state: () => ({ ...state }),
+    state: () => {
+      sync();
+      return { ...state };
+    },
     setAudience,
     providerForRun,
     /**
@@ -384,8 +569,11 @@ export function createRouter({ loadSettings, deps = {} }) {
      * that actually runs, not settings.providerFor's guess.
      */
     runSettings({ slot } = {}) {
+      sync();
       const settings = loadSettings();
-      return state.audience === 'staff' && slot !== 'public' ? staffSettings(settings) : settings?.provider ?? null;
+      if (slot === 'public') return publicRow(settings);
+      if (state.audience === 'staff') return staffSettings(settings);
+      return state.audience === 'owner' ? settings?.provider ?? null : publicRow(settings);
     },
     /**
      * wave 3 (WAVE3.md §3.5): the step brain's settings row when a run now would be split, else null.
@@ -393,14 +581,17 @@ export function createRouter({ loadSettings, deps = {} }) {
      * in providerForRun().
      */
     splitSettings({ slot, erpTarget = true } = {}) {
+      sync();
       const settings = loadSettings();
-      const audience = state.audience === 'staff' && slot !== 'public' ? 'staff' : 'public';
-      const planner = audience === 'staff' ? staffSettings(settings) : settings?.provider ?? null;
+      const audience = slot === 'public' ? 'public' : state.audience;
+      const planner = audience === 'staff' ? staffSettings(settings) : audience === 'owner' ? settings?.provider ?? null : publicRow(settings);
       const plan = splitPlan(settings, planner, audience, erpTarget);
       return plan.ok ? { ...plan.step } : null;
     },
     /** Why and when the last staff session ended ({reason, at}), or null. */
     lastSignOut: () => (lastSignOut ? { ...lastSignOut } : null),
+    /** The latest owner run that took the backup brain ({from, to, model, reason, at}), or null once the plan runs again. */
+    lastFallback: () => (lastFallback ? { ...lastFallback } : null),
     /** A trusted touch or a run step: restarts the staff idle timer (never past the hard maximum). */
     touch() {
       if (state.audience === 'staff') armIdle();
@@ -414,14 +605,37 @@ export function createRouter({ loadSettings, deps = {} }) {
      * subscription staff session. Hands never sees what is typed there.
      */
     signInEnv() {
-      if (!staff || state.audience !== 'staff' || expired()) return null;
-      const layout = operatorLayout(staff.dir);
-      const out = { cwd: layout.cwd, env: brainEnv(state.provider, layout, env) };
+      sync();
+      let rec;
+      let name;
+      if (state.audience === 'owner') {
+        // owner: the dir prepareOwner() made, for the subscription brain the settings name
+        name = loadSettings()?.provider?.name;
+        if (!owner || PROVIDER_INFO[name]?.billing !== 'subscription') return null;
+        rec = owner;
+        rec.ready = false; // ask the CLI again on the next run
+      } else {
+        if (!staff || state.audience !== 'staff' || expired()) return null;
+        rec = staff;
+        name = state.provider;
+      }
+      const layout = operatorLayout(rec.dir);
+      const out = { cwd: layout.cwd, env: brainEnv(name, layout, env) };
       // The vendor's own sign-in, unmodified. Hub runs it in a terminal with exactly this env.
-      const kind = state.provider === 'claude-code' ? 'claude' : 'codex';
+      const kind = name === 'claude-code' ? 'claude' : 'codex';
       const bin = (deps.resolveBin ?? resolveBin)(kind, env.PATH ?? '');
       out.argv = bin ? (kind === 'claude' ? [bin, 'auth', 'login', '--claudeai'] : [bin, 'login', '--device-auth']) : null;
       return out;
+    },
+    /**
+     * Owner audience: make the owner's operator dir now (if there is none), so Hub can run the
+     * vendor's sign-in before the first run. False outside owner or without a subscription brain.
+     */
+    async prepareOwner() {
+      sync();
+      if (state.audience !== 'owner' || PROVIDER_INFO[loadSettings()?.provider?.name]?.billing !== 'subscription') return false;
+      await ownerRec();
+      return true;
     },
     /** Engine start: sweep operator dirs left by an earlier engine (restart = sign-out). */
     async start() {

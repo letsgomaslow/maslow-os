@@ -10,7 +10,7 @@ import { settingsPath, enabledFlag, isPackagedInstall } from './paths.mjs';
 import {
   MODES, PROVIDERS, PROVIDER_INFO, DATA_TIERS, CATEGORIES, RISK_LEVELS, MAX_ALLOWED_SITES,
   MODEL_RE, OPENROUTER_MODEL_RE, GROQ_MODEL_RE, LOCAL_MODEL_RE,
-  OPENROUTER_REASONING_EFFORTS, OPENROUTER_MAX_TOKENS_MIN, OPENROUTER_MAX_TOKENS_MAX,
+  OPENROUTER_REASONING_EFFORTS, OPENROUTER_MAX_TOKENS_MIN, OPENROUTER_MAX_TOKENS_MAX, CLAUDE_EFFORTS,
 } from './protocol.mjs';
 import { floorViolations, hardDenyReason, DENY_SCHEMES, RESERVED_LOCAL_PORTS, isLoopbackHost } from './risk/floor.mjs';
 import { PROFILES, validateAccess, validateBudgets, kioskToggleOn } from './access/modes.mjs';
@@ -36,7 +36,9 @@ const TOP_KEYS = new Set(['schemaVersion', 'enabled', 'mode', 'allowedSites', 'p
   // wave 4 (decisions.md 2026-12-23 12:45): Open mode's confirmation floor, off unless true
   'openAsk',
   // HUB-PLAN-2026-12-24 Phase 4: push-to-talk through OpenRouter (desktop only)
-  'speech']);
+  'speech',
+  // owner 2026-12-26: the API brain a run takes when the owner's subscription brain cannot start
+  'backupProvider']);
 
 /** `memory.review` values (WAVE2 §2.2): Hub's Save/Discard, or saved after the run (desktops). */
 export const MEMORY_REVIEW = Object.freeze(['hub', 'self']);
@@ -240,20 +242,39 @@ function checkWide(obj, errs) {
 export const MOCK_ERP_SITE = Object.freeze({ origin: 'http://127.0.0.1:8765', label: 'Hands test pages (mock ERP)' });
 
 /**
+ * The brains a new settings file starts with, per profile. A kiosk: OpenRouter, paid credits with
+ * ZDR enforced (decisions.md). A desktop (owner, evals 2026-12-26): Claude Sonnet 5.6 on the
+ * owner's own Claude Code plan, and GPT-6.1 Terra on OpenRouter for a run the plan cannot take
+ * (terms not accepted, low memory, not signed in) and for public use under the kiosk flag.
+ * @param {'kiosk'|'desktop'} [profile]
+ * @returns {{provider:object, backupProvider?:object}}
+ */
+export function defaultBrains(profile = 'kiosk') {
+  if (profile === 'desktop') {
+    return {
+      provider: { name: 'claude-code', model: 'claude-sonnet-5-6', effort: 'low' },
+      backupProvider: { name: 'openrouter', model: 'openai/gpt-6.1-terra', dataTier: 'paid' },
+    };
+  }
+  return { provider: { name: 'openrouter', model: 'anthropic/claude-haiku-5.5', dataTier: 'paid' } };
+}
+
+/**
  * Defaults used when the file is missing: Hands off, Guide only, mock ERP listed.
  * A packaged install (HUB-PLAN Phase 2.3) ships no mock ERP, so it lists no sites.
+ * `profile: 'desktop'` is a desktop's first file (hub/hands.py desktop_defaults): Do, no sites,
+ * boots to the whole desktop, the owner's brains (defaultBrains). A missing file reads as a kiosk's.
  * Only used in memory and by first-time writers; an existing file is never rewritten.
- * @param {{packaged?: boolean}} [o] defaults to isPackagedInstall()
+ * @param {{packaged?: boolean, profile?: 'kiosk'|'desktop'}} [o] packaged defaults to isPackagedInstall()
  * @returns {object} Settings
  */
-export function defaults({ packaged = isPackagedInstall() } = {}) {
-  return {
+export function defaults({ packaged = isPackagedInstall(), profile = 'kiosk' } = {}) {
+  const s = {
     schemaVersion: 1,
     enabled: false,
     mode: 'guide',
     allowedSites: packaged ? [] : [{ ...MOCK_ERP_SITE }],
-    // decisions.md: OpenRouter is the default brain on NYC, paid credits with ZDR enforced.
-    provider: { name: 'openrouter', model: 'anthropic/claude-haiku-5.5', dataTier: 'paid' },
+    ...defaultBrains('kiosk'),
     staffProvider: null,
     confirmByVoice: [],
     killSwitch: { engaged: false, at: null, reason: null },
@@ -261,6 +282,8 @@ export function defaults({ packaged = isPackagedInstall() } = {}) {
     updatedAt: '',
     updatedBy: 'default',
   };
+  if (profile !== 'desktop') return s;
+  return { ...s, ...defaultBrains('desktop'), profile: 'desktop', mode: 'do', allowedSites: [], access: { bootMode: 'full_desktop' } };
 }
 
 const isObj = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
@@ -270,15 +293,16 @@ const PRINTABLE_RE = new RegExp('^[^\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200
 const MODEL_RES = { openrouter: OPENROUTER_MODEL_RE, groq: GROQ_MODEL_RE, local: LOCAL_MODEL_RE };
 
 function checkProvider(key, p, errs, { dev }) {
-  if (p === undefined || (key === 'staffProvider' && p === null)) return;
+  if (p === undefined || ((key === 'staffProvider' || key === 'backupProvider') && p === null)) return;
   if (!isObj(p)) return errs.push(`${key}: not an object`);
-  for (const k of Object.keys(p)) if (!['name', 'model', 'dataTier', 'endpoint', 'reasoning', 'maxTokens'].includes(k)) errs.push(`${key}.${k}: unknown key`);
+  for (const k of Object.keys(p)) if (!['name', 'model', 'dataTier', 'endpoint', 'reasoning', 'maxTokens', 'effort'].includes(k)) errs.push(`${key}.${k}: unknown key`);
   if (!PROVIDERS.includes(p.name)) return errs.push(`${key}.name: unknown provider`);
   const info = PROVIDER_INFO[p.name];
   if (info.billing === 'none' && !dev) errs.push(`${key}: scripted provider outside dev`);
   if (typeof p.model !== 'string') errs.push(`${key}.model: not a string`);
   else if (info.billing === 'subscription') {
-    // the vendor CLI picks its own model; an empty string means its default
+    // the vendor CLI picks its own model; an empty string means its default. Any well-formed id
+    // (protocol CLAUDE_CODE_MODELS, CODEX_MODELS, the aliases sonnet/opus/haiku, or a newer one).
     if (p.model && !MODEL_RE.test(p.model)) errs.push(`${key}.model: malformed`);
   } else if (!(MODEL_RES[p.name] ?? MODEL_RE).test(p.model)) {
     errs.push(`${key}.model: malformed`);
@@ -301,6 +325,11 @@ function checkProvider(key, p, errs, { dev }) {
   if (p.reasoning !== undefined) {
     if (p.name !== 'openrouter') errs.push(`${key}.reasoning: only for an OpenRouter brain`);
     else if (!OPENROUTER_REASONING_EFFORTS.includes(p.reasoning)) errs.push(`${key}.reasoning: one of ${OPENROUTER_REASONING_EFFORTS.join('|')}`);
+  }
+  // owner 2026-12-26: claude's --effort (subscription.mjs claudeArgs; unset means low)
+  if (p.effort !== undefined) {
+    if (p.name !== 'claude-code') errs.push(`${key}.effort: only for a Claude Code brain`);
+    else if (!CLAUDE_EFFORTS.includes(p.effort)) errs.push(`${key}.effort: one of ${CLAUDE_EFFORTS.join('|')}`);
   }
   if (p.maxTokens !== undefined) {
     if (p.name !== 'openrouter') errs.push(`${key}.maxTokens: only for an OpenRouter brain`);
@@ -354,6 +383,7 @@ export function validate(obj, { cdpPort = null, dev = false } = {}) {
   if (!isObj(obj.provider)) errs.push('provider: required');
   checkProvider('provider', obj.provider, errs, { dev });
   checkProvider('staffProvider', obj.staffProvider, errs, { dev });
+  checkProvider('backupProvider', obj.backupProvider, errs, { dev });
   checkSplit(obj.brainSplit, errs, { dev });
 
   if (!Array.isArray(obj.confirmByVoice)) errs.push('confirmByVoice: not a list');
@@ -496,13 +526,18 @@ export function originAllowed(url, settings, { cdpPort = null, anySite = false }
 }
 
 /**
- * The brain settings for an audience: `staffProvider` for staff when set, else `provider`.
+ * The brain settings for an audience: `staffProvider` for staff when set, else `provider`; in
+ * public use a subscription `provider` (a desktop's, under the kiosk flag) gives way to
+ * `backupProvider` (the router does the same, router.mjs publicRow).
  * @param {object} settings
- * @param {'public'|'staff'} [audience]
+ * @param {'public'|'staff'|'owner'} [audience]
  */
 export function providerFor(settings, audience = 'public') {
   if (audience === 'staff' && isObj(settings?.staffProvider)) return settings.staffProvider;
-  return settings?.provider ?? null;
+  const p = settings?.provider ?? null;
+  if (audience !== 'staff' && audience !== 'owner' && PROVIDER_INFO[p?.name]?.billing === 'subscription'
+    && isObj(settings?.backupProvider)) return settings.backupProvider;
+  return p;
 }
 
 /**

@@ -7,12 +7,12 @@ import { join } from 'node:path';
 import * as paths from '../lib/paths.mjs';
 import {
   validateRequest, LineDecoder, encodeLine, reply, replyError, newRunId, newNonce,
-  MAX_FRAME, RUN_ID_RE, NONCE_RE, PROVIDERS, SUBSCRIPTION_PROVIDERS, AUDIENCES, ERROR_CODES, CATEGORIES,
+  MAX_FRAME, RUN_ID_RE, NONCE_RE, PROVIDERS, SUBSCRIPTION_PROVIDERS, AUDIENCES, REQUEST_AUDIENCES, ERROR_CODES, CATEGORIES,
 } from '../lib/protocol.mjs';
 import { safeText, hostOf, appendActivity, appendAudit, appendStep, ROTATE_LINES, setLogSink, info } from '../lib/log.mjs';
 import { desktopStepLine, RULE_ID_RE as AUDIT_RULE_ID_RE } from '../lib/access/audit.mjs';
 import { RULE_ID_RE } from '../lib/policy/rules.mjs';
-import { isStricter, floorViolations, originViolation, hardDenyReason, providerAllowed, applyFloor, BLOCK_ALWAYS, FLOOR_LEVEL } from '../lib/risk/floor.mjs';
+import { isStricter, floorViolations, originViolation, hardDenyReason, providerAllowed, imageTierAllowed, applyFloor, BLOCK_ALWAYS, FLOOR_LEVEL } from '../lib/risk/floor.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'hands-test-'));
 
@@ -168,7 +168,9 @@ test('protocol: provider and audience enums follow decisions.md', () => {
   // wave 3 (WAVE3 §0): Groq (API key) and local OpenAI-compatible servers
   assert.deepEqual([...PROVIDERS].sort(), ['claude-api', 'claude-code', 'codex', 'gemini', 'groq', 'local', 'openai-api', 'openrouter', 'scripted']);
   assert.deepEqual([...SUBSCRIPTION_PROVIDERS].sort(), ['claude-code', 'codex']);
-  assert.deepEqual([...AUDIENCES], ['public', 'staff']);
+  // owner 2026-12-26: a desktop's own person; never asked for by the `audience` op
+  assert.deepEqual([...AUDIENCES], ['public', 'staff', 'owner']);
+  assert.deepEqual([...REQUEST_AUDIENCES], ['public', 'staff']);
   assert.ok(CATEGORIES.includes('recordWrite'));
 });
 
@@ -206,6 +208,7 @@ test('validateRequest: rejects bad envelopes and bodies', () => {
     { v: 1, op: 'audience', audience: 'staff', operator: 'Ana' },            // no provider
     { v: 1, op: 'audience', audience: 'public', provider: 'codex' },
     { v: 1, op: 'audience', audience: 'operator' },
+    { v: 1, op: 'audience', audience: 'owner' },
   ];
   for (const b of bad) {
     const r = validateRequest(b);
@@ -440,6 +443,25 @@ test('floor helpers', () => {
   assert.equal(providerAllowed('codex', 'staff'), true);
   assert.equal(providerAllowed('scripted', 'public'), false);
   assert.equal(providerAllowed('scripted', 'public', { dev: true }), true);
+  // owner 2026-12-26: a desktop's own person may use a subscription brain; public never
+  assert.equal(providerAllowed('claude-code', 'owner'), true);
+  assert.equal(providerAllowed('codex', 'owner'), true);
+  assert.equal(providerAllowed('openrouter', 'owner'), true);
+  assert.equal(providerAllowed('scripted', 'owner'), false);
+  assert.equal(providerAllowed('claude-code', 'visitor'), false);
+  assert.equal(imageTierAllowed({ name: 'claude-code' }, { audience: 'owner' }), true);
+  assert.equal(imageTierAllowed({ name: 'claude-code' }, { audience: 'public' }), false);
+  assert.equal(imageTierAllowed({ name: 'claude-code' }, { audience: 'owner', erpTarget: true }), false);
+});
+
+test('floor (owner 2026-12-26): a subscription provider only on the desktop profile; backupProvider never one', () => {
+  const sub = { name: 'claude-code', model: 'claude-sonnet-5-6' };
+  assert.deepEqual(floorViolations({ provider: sub }), ['provider: subscription brain in public use']);
+  assert.deepEqual(floorViolations({ profile: 'kiosk', provider: sub }), ['provider: subscription brain in public use']);
+  assert.deepEqual(floorViolations({ profile: 'desktop', provider: sub }), []);
+  assert.deepEqual(floorViolations({ profile: 'desktop', provider: sub, backupProvider: { name: 'codex', model: '' } }), ['backupProvider: subscription brain in public use']);
+  assert.deepEqual(floorViolations({ profile: 'desktop', provider: sub, backupProvider: { name: 'openrouter', model: 'openai/gpt-6.1-terra', dataTier: 'paid' } }), []);
+  assert.deepEqual(floorViolations({ backupProvider: { name: 'nope' } }), ['backupProvider: unknown provider']);
 });
 
 test('review wave 2 #10: preset lines, run-end preset and step lines with `rule` survive the writers', () => {
