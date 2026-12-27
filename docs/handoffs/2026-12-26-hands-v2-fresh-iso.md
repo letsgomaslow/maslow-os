@@ -55,7 +55,7 @@ Branch `hands-v2` (from `hands-v1`) brings the Hands v2 engine into `hands/` and
 
 ## Delivery record
 
-- `hands-v2` pushed to `origin` (`letsgomaslow/maslow-os`); CI `maslow.yml` status is in the session report. No PR opened, nothing merged. PRs and merges need the owner's OK.
+- `hands-v2` pushed to `origin` (`letsgomaslow/maslow-os`) at `b2832564e`. CI: `.github/workflows/maslow.yml` runs only on a push to `main` and on pull requests to `main`, so the branch push started no run (`gh run list --branch hands-v2` is empty, as it is for `hands-v1`); it runs when the owner approves a PR. No PR opened, nothing merged. PRs and merges need the owner's OK.
 
 ## Fresh-ISO rebuild runbook
 
