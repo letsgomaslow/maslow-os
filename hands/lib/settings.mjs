@@ -18,6 +18,7 @@ import { validateMcpServers } from './mcpc/registry.mjs';
 import { validatePresets, defaultsPresets } from './access/presets.mjs';
 import { orbSettingProblems } from './access/orb-policy.mjs';
 import { PAGE_TEXT_DEFAULTS } from './cdp/pagetext.mjs';
+import { validModelId, DEFAULT_OPENROUTER_MODEL } from './providers/openrouter.mjs';
 
 /** Local model server kinds and their default ports (WAVE3 §3.2; providers/local.mjs LOCAL_KINDS agrees). */
 export const LOCAL_ENDPOINT_KINDS = Object.freeze(['ollama', 'llamacpp', 'lmstudio']);
@@ -186,8 +187,111 @@ export function speechProblems(sp) {
           errs.push(`speech.maxSeconds: ${SPEECH_MAX_SECONDS.min}-${SPEECH_MAX_SECONDS.max}`);
         }
         break;
+      // Hands Live (WIRING.md 2)
+      case 'live':
+        errs.push(...liveProblems(v));
+        break;
       default:
         errs.push(`speech.${k}: unknown key`);
+    }
+  }
+  return errs;
+}
+
+/**
+ * Hands Live (lib/speech/live.mjs; WIRING.md 2): the `speech.live` block's defaults. On by default
+ * on the desktop profile (owner), so a desktop with speech on gets the realtime voice: GPT realtime,
+ * and the voice may ask what is on the screen (`screen: 'ask_brain'`, the describe call; the ERP and
+ * tainted runs stay refused, live.mjs SCREEN_PRIVATE). A kiosk never has it: liveOf is off unless
+ * the profile is desktop, and liveSettings (live.mjs) also follows the Omarchy kiosk flag.
+ */
+export const LIVE_DEFAULTS = Object.freeze({
+  enabled: true, model: 'openai/gpt-realtime-2.1', voice: null, turn: 'vad', vadSilenceMs: 600, bargeIn: 'auto',
+  verbatimNames: true, visionModel: DEFAULT_OPENROUTER_MODEL, screen: 'ask_brain', maxSessionMin: 25, idleMin: 3, dailyBudgetUsd: 2,
+});
+/** `speech.live` numeric ranges. */
+export const LIVE_LIMITS = Object.freeze({
+  maxSessionMin: { min: 5, max: 28 }, idleMin: { min: 1, max: 4 }, vadSilenceMs: { min: 200, max: 2000 }, dailyBudgetUsd: { min: 0, max: 50 },
+});
+/** `speech.live.screen`: how the voice may learn what is on the screen (`off`: never; `ask_brain`: the describe tool). */
+export const LIVE_SCREEN = Object.freeze(['off', 'ask_brain']);
+export const LIVE_TURNS = Object.freeze(['vad', 'push']);
+export const LIVE_BARGE_IN = Object.freeze(['auto', 'off']);
+const LIVE_VOICE_RE = /^[a-z][a-z0-9_-]{0,31}$/i;
+/** A realtime model id (`vendor/name`); not an OpenRouter chat id check, since realtime ids differ. */
+export const realtimeModelOk = (m) => typeof m === 'string' && /^[a-z0-9][\w.-]*\/[\w.:-]+$/i.test(m) && m.length <= 100;
+const inRange = (v, { min, max }) => Number.isFinite(v) && v >= min && v <= max;
+
+/**
+ * The live block in force, from settings (no kiosk flag check: live.mjs liveSettings adds it).
+ * `enabled` needs the desktop profile, speech on, and live not turned off (default on).
+ * A value that does not validate falls back to its default (validate() refuses such a file anyway).
+ * @param {object} s whole settings
+ */
+export function liveOf(s) {
+  const sp = isObj(s?.speech) ? s.speech : {};
+  const l = isObj(sp.live) ? sp.live : {};
+  const d = LIVE_DEFAULTS;
+  return {
+    enabled: s?.profile === 'desktop' && sp.enabled === true && (typeof l.enabled === 'boolean' ? l.enabled : d.enabled),
+    model: realtimeModelOk(l.model) ? l.model : d.model,
+    voice: typeof l.voice === 'string' && LIVE_VOICE_RE.test(l.voice) ? l.voice : null,
+    turn: l.turn === 'push' ? 'push' : 'vad',
+    vadSilenceMs: inRange(l.vadSilenceMs, LIVE_LIMITS.vadSilenceMs) ? Math.round(l.vadSilenceMs) : d.vadSilenceMs,
+    bargeIn: l.bargeIn === 'off' ? 'off' : 'auto',
+    verbatimNames: l.verbatimNames !== false,
+    visionModel: validModelId(l.visionModel) ? l.visionModel : d.visionModel,
+    screen: LIVE_SCREEN.includes(l.screen) ? l.screen : d.screen,
+    maxSessionMin: inRange(l.maxSessionMin, LIVE_LIMITS.maxSessionMin) ? l.maxSessionMin : d.maxSessionMin,
+    idleMin: inRange(l.idleMin, LIVE_LIMITS.idleMin) ? l.idleMin : d.idleMin,
+    dailyBudgetUsd: inRange(l.dailyBudgetUsd, LIVE_LIMITS.dailyBudgetUsd) ? l.dailyBudgetUsd : d.dailyBudgetUsd,
+  };
+}
+
+/**
+ * Problems with a `speech.live` block, empty when it is fine.
+ * @param {unknown} l
+ * @returns {string[]}
+ */
+export function liveProblems(l) {
+  if (!isObj(l)) return ['speech.live: not an object'];
+  const errs = [];
+  const range = (k, v) => {
+    const r = LIVE_LIMITS[k];
+    if (!inRange(v, r)) errs.push(`speech.live.${k}: ${r.min}-${r.max}`);
+  };
+  for (const [k, v] of Object.entries(l)) {
+    switch (k) {
+      case 'enabled':
+      case 'verbatimNames':
+        if (typeof v !== 'boolean') errs.push(`speech.live.${k}: not a boolean`);
+        break;
+      case 'model':
+        if (!realtimeModelOk(v)) errs.push('speech.live.model: not a model id');
+        break;
+      case 'visionModel':
+        if (!validModelId(v)) errs.push('speech.live.visionModel: not an OpenRouter model id');
+        break;
+      case 'voice':
+        if (v !== null && !(typeof v === 'string' && LIVE_VOICE_RE.test(v))) errs.push('speech.live.voice: a voice name or null');
+        break;
+      case 'turn':
+        if (!LIVE_TURNS.includes(v)) errs.push('speech.live.turn: vad or push');
+        break;
+      case 'bargeIn':
+        if (!LIVE_BARGE_IN.includes(v)) errs.push('speech.live.bargeIn: auto or off');
+        break;
+      case 'screen':
+        if (!LIVE_SCREEN.includes(v)) errs.push('speech.live.screen: off or ask_brain');
+        break;
+      case 'vadSilenceMs':
+      case 'maxSessionMin':
+      case 'idleMin':
+      case 'dailyBudgetUsd':
+        range(k, v);
+        break;
+      default:
+        errs.push(`speech.live.${k}: unknown key`);
     }
   }
   return errs;

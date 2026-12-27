@@ -253,6 +253,8 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
  *                  brain?:{from:string, to:string, model:string, reason:string, fallback:true}}|null,
  *             // HUB-PLAN-2026-12-24 Phase 4: push-to-talk. heard ≤300 chars; error a short code
  *             // (no_key, keyring_locked, no_mic, too_short, stt_failed, no_speech, start_refused)
+ *             // this engine reads speech.live (Hub writes that block only then; voice-wire review2 N2)
+ *             speechLive:true,
  *             speech:{enabled:boolean, state:'idle'|'listening'|'transcribing'|'speaking'|'error',
  *                     heard:string|null, error:string|null}}} Status */
 

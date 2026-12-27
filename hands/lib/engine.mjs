@@ -75,7 +75,15 @@ import { loadCatalog, reconcileTools, CATALOG_IDS } from './mcpc/catalog.mjs';
 import { detectBridge, BRIDGE } from './mcpc/bridge.mjs';
 import { signIn as connectorSignIn, signOut as connectorSignOut, signOutOperator, sweepOperators, signedIn as connectorSignedIn } from './mcpc/signin.mjs';
 // HUB-PLAN-2026-12-24 Phase 4: push-to-talk and spoken results through OpenRouter
-import { createSpeech } from './speech/index.mjs';
+import { createSpeech, speechSettings } from './speech/index.mjs';
+import { createLive, createDayStore, liveSettings } from './speech/live.mjs';
+import { synthesize as ttsSynthesize, playWav as ttsPlayWav, espeak as ttsEspeak } from './speech/tts.mjs';
+import { toWords } from './speech/numwords.mjs';
+import { keyReader } from './providers/keyring.mjs';
+import { readActivePort } from './cdp/discover.mjs';
+import { isErpTarget } from './access/modes.mjs';
+import { captureWindow } from './perceive/capture.mjs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { createHostTools } from './desktop/commands.mjs';
 import { validateRequest, MAX_GOAL_CHARS, STEER_MAX_CHARS } from './protocol.mjs';
 
@@ -136,6 +144,120 @@ export function erpOriginsFrom({ loadOdooConfig, apps } = {}) {
     } catch { /* skip */ }
   }
   return { origins: list, hosts: [...hosts], known: list.length > 0 };
+}
+
+/**
+ * Hands Live's per-day stores (WIRING.md 7) under the Hands state dir: today's realtime spend
+ * charged from cost events (`live-spend.json`, the budget) and the spend estimated but not yet
+ * confirmed (`live-estimate.json`). Each holds `{day, usd}` (mode 0600) and starts again at local
+ * midnight; a failed load starts at 0 and a failed save keeps the total in memory (createDayStore).
+ * @param {{env?:object, clock?:{now():number}, fs?:{readFileSync:Function, writeFileSync:Function, mkdirSync:Function}}} [o]
+ * @returns {{budget:{spent():number, charge(usd:number):void}, estimates:{get():number, add(usd:number):void}}}
+ */
+export function liveStores({ env = process.env, clock = Date, fs = { readFileSync, writeFileSync, mkdirSync } } = {}) {
+  const dir = stateDir(env);
+  const store = (name) => {
+    const f = join(dir, name);
+    return createDayStore({
+      clock,
+      load: () => JSON.parse(fs.readFileSync(f, 'utf8')),
+      save: (v) => {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(f, JSON.stringify(v), { mode: 0o600 });
+      },
+    });
+  };
+  const spend = store('live-spend.json');
+  const estimates = store('live-estimate.json');
+  return { budget: { spent: () => spend.get(), charge: (usd) => spend.add(usd) }, estimates };
+}
+
+/** Longest CDP /json/list reply read (the tab list). */
+const TABS_MAX_BYTES = 1024 * 1024;
+
+/**
+ * The Hands browser's open tabs (CDP `/json/list`, type `page`) for Hands Live's sensitiveScreen()
+ * (WIRING.md 4): `[]` when no Hands browser is running (no DevToolsActivePort, or nothing listens on
+ * it). Throws when the list cannot be read (the caller then says "unknown").
+ * @param {{env?:object, fetch?:typeof fetch, readPort?:Function, timeoutMs?:number}} [o]
+ * @returns {Promise<{url:string, title:string}[]>}
+ */
+export async function browserTabs({ env = process.env, fetch: fetchFn = globalThis.fetch, readPort = readActivePort, timeoutMs = 1000 } = {}) {
+  const active = readPort(demoProfile(env));
+  if (!active) return [];
+  let res;
+  try {
+    res = await fetchFn(`http://127.0.0.1:${active.port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+  } catch (e) {
+    // a port file left behind by a browser that has quit: nothing is open there
+    const code = e?.cause?.code ?? e?.code;
+    if (code === 'ECONNREFUSED') return [];
+    throw e;
+  }
+  if (!res.ok) throw new Error('tabs: bad reply');
+  const text = await res.text();
+  if (Buffer.byteLength(text) > TABS_MAX_BYTES) throw new Error('tabs: reply too large');
+  const list = JSON.parse(text);
+  if (!Array.isArray(list)) throw new Error('tabs: not a list');
+  return list.filter((t) => t?.type === 'page' && typeof t.url === 'string').map((t) => ({ url: t.url, title: typeof t.title === 'string' ? t.title : '' }));
+}
+
+/**
+ * Hands Live's sensitiveScreen() (WIRING.md 4, final review: screen privacy by what is open now).
+ * true: an ERP tab (any, focused or not), an ERP window (title or Chrome app class), or a tab of a
+ * tainted or ERP run (the current one, else the last) is open; a tainted run that kept no pages
+ * counts as still showing. null: cannot tell (no ERP origin known, the window list or the tabs
+ * unreadable). false only when every check passed. ask_brain describes the screen only on false.
+ * @param {{erp:() => {origins:string[], hosts:string[], known:boolean}, clients:() => Promise<unknown>,
+ *          tabs:() => Promise<unknown>, access?:() => object, run:() => object|null}} d
+ * @returns {Promise<boolean|null>}
+ */
+export async function sensitiveScreenFrom({ erp: erpOf, clients: clientsOf, tabs: tabsOf, access = () => null, run: runOf }) {
+  let erp;
+  try {
+    erp = erpOf();
+  } catch {
+    return null;
+  }
+  if (!erp?.known) return null;
+  let clients;
+  let tabs;
+  try {
+    clients = await clientsOf();
+    tabs = await tabsOf();
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(clients) || !Array.isArray(tabs)) return null;
+  const origin = (u) => {
+    try {
+      return new URL(u).origin;
+    } catch {
+      return null;
+    }
+  };
+  if (tabs.some((t) => erp.origins.includes(origin(t?.url)))) return true;
+  let acc = null;
+  try {
+    acc = access();
+  } catch { /* the floor titles still apply */ }
+  if (clients.some((c) => isErpTarget({ title: c?.title, cls: c?.class }, acc, { erpHosts: erp.hosts }))) return true;
+  const last = runOf();
+  if (last && (last.tainted || last.erpTouched)) {
+    const urls = last.urls instanceof Set ? last.urls : null;
+    // a page is its origin and path: another hash or query is still the page the run saw (review #9)
+    const page = (u) => {
+      try {
+        const x = new URL(u);
+        return x.origin + x.pathname;
+      } catch {
+        return typeof u === 'string' ? u : null;
+      }
+    };
+    const seen = urls ? new Set([...urls].map(page)) : null;
+    if (!seen || seen.size === 0 || tabs.some((t) => seen.has(page(t?.url)))) return true;
+  }
+  return false;
 }
 
 /** config/apps.json, per origin (Lane 2). */
@@ -1087,15 +1209,117 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     if (!v.ok) throw new HandsError('INVALID_REQUEST', 'not a goal');
     return runs.start(LISTEN_CONN, v.req);
   };
+  // Hands Live (lib/speech/live.mjs, WIRING.md 4): the realtime voice session. Created below; its
+  // view is merged into status.speech next to push-to-talk's.
+  /** @type {ReturnType<typeof createLive>|null} */
+  let live = null;
+  let liveView = { live: 'off' };
+  /** status.speech: push-to-talk's view, plus the live state, its error and a confirmation waiting for a yes. */
+  // `live` is there only while Hands Live is on in settings here (desktop, speech on, no kiosk flag)
+  // or a session is still up: the overlay then takes taps; without it, hold-to-talk only, as before.
+  const liveHere = () => {
+    try {
+      return liveSettings(loadSettings().settings, { env }).enabled === true;
+    } catch {
+      return false;
+    }
+  };
+  const speechStatus = () => {
+    const sp = speech.view();
+    const v = liveView ?? {};
+    const state = v.live ?? 'off';
+    if (state === 'off' && !v.error && !liveHere()) return sp;
+    return { ...sp, live: state, ...(v.error ? { error: v.error } : {}), ...(v.pending_confirm ? { pending_confirm: v.pending_confirm } : {}) };
+  };
   const speech = deps.speech ?? createSpeech({
     settings: () => loadSettings().settings, env, log, ...(deps.speechDeps ?? {}),
     deliver: voiceDeliver,
-    onChange: (sp) => status.update({ speech: sp }),
+    onChange: () => status.update({ speech: speechStatus() }),
   });
+  const openrouterKey = deps.readKey ?? keyReader(PROVIDER_INFO.openrouter.keyAccount);
+  const appsOrNull = () => {
+    try {
+      return loadApps();
+    } catch {
+      return null;
+    }
+  };
+  /** One picture of the focused monitor (desktop only; ask_brain with no run). JPEG, no pixels kept. */
+  const captureDesktop = async () => {
+    const mons = await hyprRead('monitors');
+    const m = (Array.isArray(mons) ? mons : []).find((x) => x?.focused === true);
+    if (!m) return null;
+    const sc = Number(m.scale) > 0 ? Number(m.scale) : 1;
+    const t90 = Number(m.transform) % 2 === 1;
+    const w = (t90 ? m.height : m.width) / sc;
+    const h = (t90 ? m.width : m.height) / sc;
+    const shot = await captureWindow({ rect: { x: m.x, y: m.y, w, h }, cls: '', title: '' }, { maxEdge: 1280, keepPixels: false, execFile: desktopExecFile });
+    return shot?.data ? { dataUrl: `data:${shot.mime};base64,${shot.data}` } : null;
+  };
+  const stores = deps.liveStores ?? liveStores({ env, clock });
+  live = deps.live ?? createLive({
+    settings: () => loadSettings().settings,
+    // late bound: runs is assigned below; `run` is the real run object (live reads its taint flags)
+    runs: {
+      get run() { return runs.run; },
+      get ui() { return runs.ui; },
+      get uiConn() { return runs.uiConn; },
+      start: (c, r) => runs.start(c, r), steer: (c, r) => runs.steer(c, r), stop: (c, r) => runs.stop(c, r),
+      pause: (c, r) => runs.pause(c, r), resume: (c, r) => runs.resume(c, r), answer: (c, r) => runs.answer(c, r),
+      latestShot: () => runs.latestShot(),
+    },
+    readKey: openrouterKey, env, clock, ...(deps.timers ? { timers: deps.timers } : {}), log,
+    budget: stores.budget, estimates: stores.estimates,
+    capture: captureDesktop,
+    sensitiveScreen: () => sensitiveScreenFrom({
+      erp: () => erpOriginsFrom({ loadOdooConfig: () => odooConfig(), apps: appsOrNull() }),
+      clients: () => hyprRead('clients'),
+      tabs: () => (deps.browserTabs ?? browserTabs)({ env }),
+      access: () => loadSettings().settings?.access ?? null,
+      run: () => runs.run ?? runs.lastRun,
+    }),
+    // review 4 #2: Hands speaks the confirmation itself, with its own TTS (never the realtime voice,
+    // which page text can steer), numbers as words; espeak-ng when that fails; a throw when neither played
+    confirmSpeak: async ({ text, words }) => {
+      const said = typeof words === 'string' && words ? words : toWords(String(text ?? ''));
+      const sp = speechSettings(loadSettings().settings, { env });
+      let ok = false;
+      try {
+        const k = await openrouterKey();
+        if (k?.state === 'ready' && k.key) {
+          const wav = await ttsSynthesize({ text: said, model: sp.ttsModel, voice: sp.voice, key: k.key });
+          ok = await ttsPlayWav({ wav, env }).done;
+        }
+      } catch {
+        ok = false;
+      }
+      if (!ok) ok = await ttsEspeak({ text: said, env }).done;
+      if (!ok) throw new Error('confirmation prompt not played');
+    },
+    onChange: (v) => {
+      liveView = v;
+      status.update({ speech: speechStatus() });
+    },
+    ...(deps.liveDeps ?? {}),
+  });
+  /** Live turned off in settings clears a fallback and ends a paused session (voice-wire review #6). */
+  const liveRecheck = () => {
+    try {
+      live.settingsChanged?.();
+    } catch { /* the voice is best effort */ }
+  };
   /** Overlay connections whose close cancels a recording. */
   const listenConns = new WeakSet();
+  /** Overlay connections whose close pauses Hands Live. */
+  const liveConns = new WeakSet();
   /** Speak the short line of a finished run or a question (never the answer: it may quote the page). */
   const speakEvent = (msg) => {
+    // Hands Live gets every run event (the end event too, while runs.run is still the run: its taint)
+    try {
+      live.onRunEvent(msg);
+    } catch { /* the voice is best effort */ }
+    // while live holds the session the realtime voice says it: nothing is spoken twice
+    if (live.active()) return;
     if (msg?.type !== 'done' && msg?.type !== 'failed' && msg?.type !== 'question') return;
     Promise.resolve().then(() => speech.speak(msg.say)).catch(() => {});
   };
@@ -1341,8 +1565,9 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       // Polls read; only changes write status.json.
       case 'status': {
         if (!runs.run) refreshBrowser().catch(() => {}); // a later poll sees the result
+        liveRecheck();
         // speech.enabled also follows the Omarchy kiosk flag, which sends no reload: a flip is a change
-        const sp = speech.view();
+        const sp = speechStatus();
         if (status.get().speech?.enabled !== sp.enabled) status.update({ speech: sp });
         return status.view({ ...runs.statusFields(), provider: providerStatus(), browser: browserState, speech: sp });
       }
@@ -1355,8 +1580,9 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
           presetState?.refreshVoice?.();
         } catch { /* voice.json stays as it was */ }
         const s = loadSettings();
+        liveRecheck();
         // speech.enabled is a setting too: Hub reads it from status.json (hub/hands.py), not the socket
-        status.update({ ...runs.statusFields(), provider: providerStatus(), speech: speech.view() });
+        status.update({ ...runs.statusFields(), provider: providerStatus(), speech: speechStatus() });
         return { revision: s.revision };
       }
       case 'check_provider': return checkProvider();
@@ -1393,6 +1619,7 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       // HUB-PLAN Phase 4.3: push-to-talk, only on the overlay's ui connection; speech says whether it is on here
       case 'listen':
         if (!conn || conn !== runs.uiConn) throw new HandsError('NOT_OVERLAY', 'overlay only');
+        liveRecheck();
         if (req.action === 'start' && !listenConns.has(conn)) {
           // an overlay that goes away mid-press never leaves the microphone open
           listenConns.add(conn);
@@ -1400,7 +1627,27 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
             if (speech.view().state === 'listening') speech.listen('cancel');
           });
         }
+        // Hands Live: while the session is on, hold-to-talk feeds its buffer (push returns false when it is off)
+        if ((req.action === 'start' || req.action === 'stop') && live.push(req.action)) return { state: speech.view().state, live: live.view().live };
+        // while live holds the session (connecting, paused with its socket, or a push it refused) a
+        // hold never falls through to a plain recording: that would be a second, unseen task (review2 N1)
+        if ((req.action === 'start' || req.action === 'stop') && live.active()) return { state: speech.view().state, live: live.view().live };
+        // a cancel closes the session's gate (turn "push", review #3) and any plain recording still going
+        if (req.action === 'cancel' && live.push('cancel') && speech.view().state !== 'listening') return { state: speech.view().state, live: live.view().live };
         return speech.listen(req.action);
+      // Hands Live (WIRING.md 4): the realtime voice session, only on the overlay's ui connection
+      case 'live':
+        if (!conn || conn !== runs.uiConn) throw new HandsError('NOT_OVERLAY', 'overlay only');
+        if (!liveConns.has(conn)) {
+          // an overlay that goes away never leaves the microphone open: the voice pauses (a run goes on)
+          liveConns.add(conn);
+          conn.onClose?.(() => {
+            try {
+              live.overlayGone?.();
+            } catch { /* already off */ }
+          });
+        }
+        return live.action(req.action, conn);
       default:
         throw new HandsError('INVALID_REQUEST', 'unknown op');
     }
@@ -1423,11 +1670,15 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     refreshBrowser,
     /** The profile now (settings and the kiosk flag): install-watch restarts desktops only. */
     profile: () => profileOf(loadSettings().settings, env),
-    /** True while a run is active or Voice is listening, transcribing or speaking (no restart then). */
+    /** Hands Live (tests and the eval arm L.mjs). */
+    live,
+    /** True while a run is active, Voice is listening, transcribing or speaking, or Hands Live is talking (no restart then). */
     busy() {
       const r = runs.run;
       if (r && !r.finished) return true;
       try {
+        // Hands Live: a session talking or rotating its socket is busy too (paused is not)
+        if (['live', 'rotating'].includes(live.view().live)) return true;
         return ['listening', 'transcribing', 'speaking'].includes(speech.view().state);
       } catch {
         return true;
@@ -1444,7 +1695,7 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
           (deps.sweepOperators ?? sweepOperators)({ env, keep: [] });
         } catch { /* nothing to clear */ }
       }
-      status.update({ ...runs.statusFields(), audience: router.state().audience, operator: null, provider: providerStatus(), browser: browserState, speech: speech.view() });
+      status.update({ ...runs.statusFields(), audience: router.state().audience, operator: null, provider: providerStatus(), browser: browserState, speech: speechStatus() });
       // 2026-12-26: a desktop without a knowledge index gets one, a while after start (low priority)
       const s0 = loadSettings().settings;
       if (profileOf(s0, env) === 'desktop' && wideSettings(s0).knowledge.enabled && knowledge.ensure) {
@@ -1464,6 +1715,8 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       if (kbTimer) clearTimeout(kbTimer);
       kbTimer = null;
       speech.close();
+      // Hands Live first: its tools call runs, and it must not outlive the run manager
+      await live.shutdown().catch(() => {});
       await runs.shutdown();
       await router.close().catch(() => {});
       await server?.close();

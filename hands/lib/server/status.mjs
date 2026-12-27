@@ -7,7 +7,7 @@
 
 import * as nodeFs from 'node:fs';
 import { dirname } from 'node:path';
-import { STATUS_HEARTBEAT_S, STATUS_STATES, SETTINGS_WAVE, SPEECH_STATES, SPEECH_HEARD_MAX } from '../protocol.mjs';
+import { STATUS_HEARTBEAT_S, STATUS_STATES, SETTINGS_WAVE, SPEECH_STATES, SPEECH_HEARD_MAX, LIVE_STATES, PENDING_CONFIRM_MAX } from '../protocol.mjs';
 import { safeText } from '../log.mjs';
 
 /**
@@ -25,6 +25,16 @@ export function writeStatus(obj, { path, fs = nodeFs, pid = process.pid }) {
 const iso = (ms) => new Date(ms).toISOString();
 
 /**
+ * status.speech.pending_confirm as Hub and the overlay get it: {summary, expires_at} (engine clock
+ * ms), the summary plain text and capped, or null when it is not one.
+ * @param {unknown} pc
+ */
+export function pendingConfirm(pc) {
+  if (!pc || typeof pc !== 'object' || typeof pc.summary !== 'string' || !pc.summary || !Number.isFinite(pc.expires_at)) return null;
+  return { summary: safeText(pc.summary, PENDING_CONFIRM_MAX), expires_at: pc.expires_at };
+}
+
+/**
  * The engine's status record and its writer.
  * @param {{path:string, version?:string, fs?:object, pid?:number, clock?:{now():number},
  *          timers?:{setInterval:Function, clearInterval:Function}, onError?:(e:unknown) => void}} opts
@@ -39,6 +49,8 @@ export function createStatus({ path, version = '0.1.0', fs = nodeFs, pid = proce
     version,
     // final judge F3: the settings this engine reads; Hub keeps newer options locked without it
     settingsWave: SETTINGS_WAVE,
+    // voice-wire review2 N2: this engine reads `speech.live`; Hub writes that block only when it says so
+    speechLive: true,
     state: 'idle',
     startedAt: iso(now),
     updatedAt: iso(now),
@@ -67,6 +79,9 @@ export function createStatus({ path, version = '0.1.0', fs = nodeFs, pid = proce
         state: SPEECH_STATES.includes(sp.state) ? sp.state : 'error',
         heard: typeof sp.heard === 'string' && sp.heard ? safeText(sp.heard, SPEECH_HEARD_MAX) : null,
         error: typeof sp.error === 'string' && sp.error ? safeText(sp.error, 30) : null,
+        // Hands Live (WIRING.md 1): the realtime session's state, and a spoken start or change waiting for a yes
+        ...(sp.live !== undefined ? { live: LIVE_STATES.includes(sp.live) ? sp.live : 'off' } : {}),
+        ...(pendingConfirm(sp.pending_confirm) ? { pending_confirm: pendingConfirm(sp.pending_confirm) } : {}),
       };
     }
     return next;

@@ -48,7 +48,9 @@ export function speechSettings(settings, { env = process.env, exists = existsSyn
 }
 
 /** Short error codes in status.speech.error. */
-export const SPEECH_ERRORS = Object.freeze(['no_key', 'keyring_locked', 'no_mic', 'too_short', 'stt_failed', 'no_speech', 'start_refused']);
+export const SPEECH_ERRORS = Object.freeze(['no_key', 'keyring_locked', 'no_mic', 'too_short', 'stt_failed', 'no_speech', 'start_refused',
+  // Hands Live (live.mjs): the realtime session could not open or was lost; push-to-talk still works
+  'live_unavailable']);
 
 /**
  * @param {{settings:() => object, env?:object, spawn?:Function, fetch?:typeof fetch,

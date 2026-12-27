@@ -70,6 +70,15 @@ export const OVERLAY_EXES = Object.freeze(['/usr/bin/quickshell', '/usr/bin/qs']
  * socket connection, so no client can be it; `steer` from it is `by:"voice"` without a peer check.
  */
 export const LISTEN_CONN = Object.freeze({ id: 'listen', listen: true, closed: false });
+/**
+ * Hands Live (lib/speech/live.mjs; WIRING.md 3): the realtime voice session's own connection. Like
+ * LISTEN_CONN it is never a socket, so no client can be it: the person at the screen spoke, and
+ * live.mjs checked the turn (authority per reply chain, confirmations). Its answers keep every
+ * voice check but the peer lookup, and must carry Hands' own word count of the turn.
+ */
+export const LIVE_CONN = Object.freeze({ id: 'live', live: true, closed: false });
+/** At most this many page addresses are kept per run for Hands Live's screen check (run.urls). */
+export const RUN_URLS_MAX = 50;
 
 const say = Object.freeze({
   CDP_GATE: "I can't reach the demo browser.",
@@ -327,6 +336,8 @@ export class RunManager {
       recorder: null, replay: null, replayId: null, lastSnap: null,
       // wave 3 (§1.6): instructions added mid-run; a steered run is never recorded as saved steps
       steer: createSteerQueue(), steered: false,
+      // Hands Live (WIRING.md 4): the page addresses this run looked at, for sensitiveScreen()
+      urls: new Set(),
     };
     run.audience = this.#audience(run);
     this.run = run;
@@ -341,7 +352,8 @@ export class RunManager {
   async answer(conn, req) {
     const run = this.#current(req.run);
     if (req.question) {
-      if (req.by === 'voice' && conn !== this.uiConn) await this.#requirePeer(conn, 'voice');
+      if (conn === LIVE_CONN && !(Number.isInteger(req.utterance_words) && req.utterance_words >= 1)) throw new HandsError('ANSWER_STALE', 'no transcript of the answer');
+      if (req.by === 'voice' && conn !== this.uiConn && conn !== LIVE_CONN) await this.#requirePeer(conn, 'voice');
       return this.#answerQuestion(this.#current(req.run), conn, req);
     }
     const c = run.confirm;
@@ -355,7 +367,8 @@ export class RunManager {
       if (this.#inputGuard(run)) throw new HandsError('NOT_ALLOWED', 'input in flight');
       by = 'touch';
     } else if (req.by === 'voice') {
-      await this.#requirePeer(conn, 'voice');
+      // Hands Live's own connection is the engine's (no peer); every other voice check stays
+      if (conn !== LIVE_CONN) await this.#requirePeer(conn, 'voice');
       // Open mode (decisions.md 2026-12-23 12:35): the card itself says a spoken yes may answer it
       // (risk/policy openVoice: off the ERP, not the app card, not after an ERP read)
       const allowedByVoice = c.confirmBy === 'touch_or_voice'
@@ -367,6 +380,7 @@ export class RunManager {
       if (req.heard_at <= c.emittedAt + promptMs) throw new HandsError('ANSWER_STALE', 'heard before the question ended');
       if (run.origin.turn && req.turn_id === run.origin.turn) throw new HandsError('ANSWER_STALE', 'same turn as the request');
       if (req.utterance_words !== undefined && req.utterance_words > VOICE_ANSWER_MAX_WORDS) throw new HandsError('ANSWER_STALE', 'answer too long');
+      if (conn === LIVE_CONN && !(Number.isInteger(req.utterance_words) && req.utterance_words >= 1)) throw new HandsError('ANSWER_STALE', 'no transcript of the answer');
       if (await run.browser?.mediaPlaying?.().catch(() => true)) throw new HandsError('MEDIA_PLAYING', 'the page is playing audio');
       if (run.confirm !== c) throw new HandsError('NO_PENDING_PROMPT', 'card closed');
       by = 'voice';
@@ -399,8 +413,8 @@ export class RunManager {
     if (fromUi) {
       by = req.by === 'typed' ? 'typed' : 'touch';
       if (this.#inputGuard(run)) throw new HandsError('NOT_ALLOWED', 'input in flight');
-    } else if (conn === LISTEN_CONN) {
-      // the engine's push-to-talk (engine.mjs voiceDeliver): the person at the screen spoke
+    } else if (conn === LISTEN_CONN || conn === LIVE_CONN) {
+      // the engine's push-to-talk (engine.mjs voiceDeliver) or Hands Live: the person at the screen spoke
       by = 'voice';
     } else if (req.by === 'voice') {
       await this.#requirePeer(conn, 'voice');
@@ -426,6 +440,21 @@ export class RunManager {
     this.#event(run, { type, ...ev });
     this.#setUi({ steer: { pending: run.steer.pending() } });
     return { pending: run.steer.pending(), n: r.n, ...(run.pause ? { paused: true } : {}) };
+  }
+
+  /**
+   * Hands Live's ask_brain (WIRING.md 3, review finding 1): the screenshot of the current run, for
+   * the voice to have described. null: no run at all (live may capture the desktop) or no pixels
+   * yet; {blocked:true}: the run is tainted or touched the ERP (the answerShare rule), so neither its
+   * screenshot nor a fresh capture of that screen may be described.
+   * @returns {{dataUrl:string}|{blocked:true}|null}
+   */
+  latestShot() {
+    const run = this.run;
+    if (!run) return null;
+    if (run.tainted || run.erpTouched) return { blocked: true };
+    const img = run.lastSnap?.wide?.image;
+    return img?.data ? { dataUrl: `data:${img.mime};base64,${img.data}` } : null;
   }
 
   /** Pause (§3.1): anyone may pause. A card already waiting is left as it is. */
@@ -454,7 +483,7 @@ export class RunManager {
   async resume(conn, req) {
     const run = this.#current(req.run);
     if (conn !== this.uiConn && req.by !== 'voice') throw new HandsError('NOT_ALLOWED', 'only the overlay or Voice may resume');
-    if (conn !== this.uiConn) await this.#requirePeer(conn, 'voice');
+    if (conn !== this.uiConn && conn !== LIVE_CONN) await this.#requirePeer(conn, 'voice');
     if (!run.pause) return { state: run.state };
     if (conn === this.uiConn && this.#inputGuard(run)) throw new HandsError('NOT_ALLOWED', 'input in flight');
     run.browser?.activity?.({ presence: conn === this.uiConn });
@@ -1184,6 +1213,7 @@ export class RunManager {
       const w = wideSettings(this.d.loadSettings().settings);
       const snap = await b.observe({ look, imagesOk: this.#imagesOk(run, { snapshot: lastSnap }), maxEdge: w.perception.maxEdge, som: w.perception.som, keepPixels: w.perception.verifyClicks });
       run.lastSnap = snap;
+      if (typeof snap?.url === 'string' && snap.url && run.urls.size < RUN_URLS_MAX) run.urls.add(snap.url);
       // wave 2: the window must still be one the preset allows (focus_window, a new page)
       const pa = run.preset && b.target ? presetAllowsTarget(b.target, run.preset) : { ok: true };
       if (!pa.ok) throw new HandsError('NOT_IN_MODE', pa.reason, { reason: pa.reason });
@@ -1641,7 +1671,9 @@ export class RunManager {
       this.d.log?.info?.('activity write failed', { error: e });
     }
     this.#memoryFinish(run, outcome);
-    this.lastRun = { id: run.id, backlog: [...run.backlog], at: this.clock.now() };
+    // Hands Live (WIRING.md 3, 4): the finished run's taint, and its pages, outlive it for sensitiveScreen()
+    this.lastRun = { id: run.id, backlog: [...run.backlog], at: this.clock.now(),
+      tainted: run.tainted === true, erpTouched: run.erpTouched === true, urls: new Set(run.urls ?? []) };
     for (const c of run.subs) c.close();
     run.subs.clear();
     if (this.run === run) this.run = null;

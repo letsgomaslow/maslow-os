@@ -259,10 +259,18 @@ export const OPS = freeze([
   // 2026-12-26 (owner), Hub only: `preferences {action:get|set|add|remove|accept|reject}` the person's
   // preference rules; accept / reject decide on one Hands suggested (review: never used before accepted)
   'preferences',
+  // Hands Live (lib/speech/live.mjs, WIRING.md 1): `live {action}` the realtime voice session, overlay only
+  'live',
 ]);
 
 /** `listen.action` values: start recording, stop and use it, or throw it away. */
 export const LISTEN_ACTIONS = freeze(['start', 'stop', 'cancel']);
+/** `live.action` values (Hands Live): start or resume a session, pause it, resume it, end it (or stop the run). */
+export const LIVE_ACTIONS = freeze(['start', 'pause', 'resume', 'end']);
+/** `status.speech.live` values: the realtime voice session's state. */
+export const LIVE_STATES = freeze(['off', 'connecting', 'live', 'paused', 'rotating', 'fallback']);
+/** `status.speech.pending_confirm.summary`: the spoken start or change waiting for a yes, at most this many characters. */
+export const PENDING_CONFIRM_MAX = 240;
 /** `status.speech.state` values. */
 export const SPEECH_STATES = freeze(['idle', 'listening', 'transcribing', 'speaking', 'error']);
 /** `status.speech.heard`: the last transcript, at most this many characters. */
@@ -634,6 +642,7 @@ const BODY = {
     return clean({ run, text, by: oneOf(o, 'by', STEER_BY) ?? 'cli' });
   },
   listen: (o) => ({ action: oneOf(o, 'action', LISTEN_ACTIONS, { required: true }) }),
+  live: (o) => ({ action: oneOf(o, 'action', LIVE_ACTIONS, { required: true }) }),
   preferences(o) {
     const action = oneOf(o, 'action', PREFERENCE_ACTIONS, { required: true });
     const rule = (r) => clean({
