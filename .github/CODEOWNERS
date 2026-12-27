@@ -1,2 +1,5 @@
-# Merges to protected branches need sign-off from an org owner.
-* @dhh @ryanrhughes
+# Maslow OS is maintained downstream of Omarchy. Every path is owned by the
+# Maslow owner, so "require review from code owners" never waits on upstream
+# maintainers. Upstream sync PRs and the maslow -> main promotion PR are
+# reviewed here too.
+* @rakeshdavid

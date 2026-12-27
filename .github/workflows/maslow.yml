@@ -2,14 +2,27 @@ name: Maslow OS downstream checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, maslow]
+  # Sync PRs target maslow; the owner's maslow -> main PR targets main.
   pull_request:
-    branches: [main]
+    branches: [main, maslow]
+  # Lets the upstream sync workflow start these checks on a sync/upstream-*
+  # branch when it pushes with the built-in token (which starts no workflows).
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  upstream-sync-tool:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit-test the upstream sync classifier and decision logic
+        run: python3 -m unittest discover -s .github/scripts -v
+      - name: Check the DOWNSTREAM.md paths map parses
+        run: python3 .github/scripts/upstream_sync.py check-map
+
   brand:
     runs-on: ubuntu-latest
     steps:
