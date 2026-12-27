@@ -506,7 +506,9 @@ class MvpServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.service.session_expired(now=quiet))
         self.service.agent_jobs.add("codex")
         self.assertFalse(self.service.session_expired(now=quiet))
-        self.assertTrue(self.service.session_expired(now=self.service.session_started + 30 * 60))
+        # A second past the 30-minute cap: exactly at it, (started + 1800) - started
+        # rounds below 1800 for some monotonic start values (about 1 in 40).
+        self.assertTrue(self.service.session_expired(now=self.service.session_started + 30 * 60 + 1))
 
     async def test_slow_action_answers_quickly_and_reports_only_failures_or_questions(self):
         notices = []
