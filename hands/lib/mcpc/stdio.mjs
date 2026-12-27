@@ -11,6 +11,10 @@
 // `bridge` field, set by the registry and never a settings key: `env` adds only
 // BRIDGE_ENV_KEYS (the token folder, the URL catcher's output file, BROWSER),
 // and `pathPrefix` puts the URL catcher first in PATH.
+//
+// Connections v1: a Maslow Connect launcher's spec carries `connectBus` (also set by the
+// registry only): its environment gains DBUS_SESSION_BUS_ADDRESS, built here as
+// unix:path=$XDG_RUNTIME_DIR/bus, never passed through from the engine's own environment.
 
 import { spawn as nodeSpawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
@@ -48,6 +52,11 @@ const ABS_PATH_RE = /^\/[^\0:]{1,4000}$/;
  */
 export function specEnv(spec, env = process.env) {
   const out = stdioEnv(env);
+  // connections v1: the Maslow Connect launcher (registry `connectBus`, never a settings key) gets
+  // the session bus for Secret Service, only in its standard form under the runtime dir
+  if (spec?.connectBus === true && typeof out.XDG_RUNTIME_DIR === 'string' && /^\/run\/user\/[0-9]{1,10}$/.test(out.XDG_RUNTIME_DIR)) {
+    out.DBUS_SESSION_BUS_ADDRESS = `unix:path=${out.XDG_RUNTIME_DIR}/bus`;
+  }
   const b = spec?.bridge;
   if (!b || typeof b !== 'object') return out;
   for (const k of BRIDGE_ENV_KEYS) {
