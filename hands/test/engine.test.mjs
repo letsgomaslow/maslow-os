@@ -603,3 +603,19 @@ test('isHubPeer: python3 running maslow-handsctl or maslow-hubctl as its script 
   assert.equal(isHubPeer(null, cmd([handsctl])), false);
   assert.equal(isHubPeer({ pid: 7 }, { readFile: () => { throw new Error('gone'); }, readlink: () => '/usr/bin/python3.14', realpath }), false);
 });
+
+test('engine: a desktop starts a knowledge index build after start (2026-12-26); a kiosk never does', async () => {
+  for (const [profile, want] of [['desktop', 1], ['kiosk', 0]]) {
+    let built = 0;
+    const t = setup({ s: settings({ profile }), extraDeps: { kbBuild: () => { built += 1; }, kbBuildDelayMs: 0 } });
+    await t.engine.start();
+    try {
+      for (let k = 0; k < 50 && built < want; k++) await sleep(10);
+      await sleep(20);
+      assert.equal(built, want, profile);
+    } finally {
+      await t.engine.stop();
+      t.done();
+    }
+  }
+});

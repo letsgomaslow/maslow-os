@@ -51,6 +51,7 @@ import { idleStopMs, runsPerHour } from '../access/profile-defaults.mjs';
 import { gateProfile, stepPermit } from '../access/write-gate.mjs';
 import { createSteerQueue, steeredEvent } from '../agent/steer.mjs';
 import { answerShare, capAnswer } from '../agent/answer.mjs';
+import { KIOSK_LOOKUP_KINDS } from '../agent/tools.mjs';
 import { GROQ_BUSY_SAY, GROQ_TOO_LARGE_SAY, GROQ_WAIT_SAY } from '../providers/groq.mjs';
 
 /** Recent run events replayed to a subscriber that arrives after `start` returned. */
@@ -865,6 +866,20 @@ export class RunManager {
       } catch {
         run.kb = null;
       }
+      // 2026-12-26: a desktop with no index yet starts one in the background, for the next run
+      if (!run.kb && run.profile === 'desktop') {
+        try {
+          this.d.knowledge.ensure?.();
+        } catch { /* lookup stays off */ }
+      }
+    }
+    // 2026-12-26 (owner): the person's preferences reach the brain's first prompt, before it picks an app
+    run.preferences = [];
+    // 2026-12-26 review: only rules the person accepted; a suggestion from Hands never reaches a prompt
+    if (run.profile === 'desktop' && this.d.preferences) {
+      try {
+        run.preferences = (this.d.preferences.list() ?? []).filter((r) => r && r.status !== 'suggested');
+      } catch { /* none */ }
     }
     // wave 2 (WAVE2 §1.1, §3.3): business rules for this run, reloaded when a policy file changed
     if (w.policies.enabled && this.d.policies) {
@@ -1107,6 +1122,18 @@ export class RunManager {
     }
   }
 
+  /** One audit line per preference Hands suggested (2026-12-26): the rule's words, capped; never page text. */
+  #auditPreference(run, rule, replaced) {
+    try {
+      const line = { run: run.id, n: Number.isSafeInteger(run.step) ? run.step : null, route: 'host', kind: 'remember_preference',
+        id: rule.id, when: safeText(rule.when, 120), use: safeText(rule.use, 120), replaced: replaced === true, status: 'suggested', by: 'auto' };
+      (this.d.appendAudit ?? ((e) => defaultAppendStep(e, { env: this.d.env })))(line);
+      this.d.log?.info?.('preference remembered', { run: run.id, id: rule.id });
+    } catch (e) {
+      this.d.log?.info?.('audit write failed', { error: e });
+    }
+  }
+
   #loopDeps(run, provider) {
     const b = run.browser;
     const settingsNow = () => {
@@ -1145,6 +1172,8 @@ export class RunManager {
         open: presetOpen(run.preset),
         // 2026-12-25: the device profile (a desktop Open Guide run may open a site)
         profile: run.profile,
+        // 2026-12-26 review: the profile now (the kiosk flag may have appeared since the run started)
+        liveProfile: wideSettings(settings).profile,
       };
     };
 
@@ -1373,9 +1402,21 @@ export class RunManager {
     };
 
     const w0 = wideSettings(this.d.loadSettings().settings);
+    // 2026-12-26 review: the kiosk flag appearing mid-run takes the desktop-only tools away at the
+    // next tool call (loadSettings reads the flag: its profile is kiosk while the flag exists)
+    const stillDesktop = () => {
+      try {
+        return wideSettings(this.d.loadSettings().settings).profile === 'desktop';
+      } catch {
+        return false;
+      }
+    };
     // 2026-12-26: run_command / launch_app only for a desktop-profile run outside Guide (never a kiosk)
     const host = this.d.commands ?? null;
     const hostOk = !!host && run.profile === 'desktop' && run.mode !== 'guide';
+    // 2026-12-26: remember_preference on the desktop profile only, in Do and dry_run (review: never Guide)
+    const prefs = this.d.preferences ?? null;
+    const prefsOk = !!prefs && run.profile === 'desktop' && run.mode !== 'guide';
     const hostApps = () => {
       try {
         return hostOk ? host.apps() ?? [] : [];
@@ -1383,6 +1424,7 @@ export class RunManager {
         return [];
       }
     };
+    const notDesktop = { ok: false, refused: 'desktop_only', error: 'refused: this machine is a kiosk now' };
     return {
       provider: brain,
       observe,
@@ -1394,6 +1436,7 @@ export class RunManager {
       budgets: run.budgets ?? undefined,
       toolScope: () => {
         const ok = this.#imagesOk(run, { snapshot: lastSnap }).ok;
+        const desk = (hostOk || prefsOk) && stillDesktop();
         return {
           route: b.route === 'desktop' ? 'desktop' : 'dom',
           images: ok && !!lastSnap?.wide?.image,
@@ -1401,8 +1444,9 @@ export class RunManager {
           windows: b.windowsAvailable === true,
           lookup: !!run.kb,
           extra: run.mode === 'guide' ? [] : [...(b.toolDecls?.() ?? []), ...(run.mcp?.decls?.() ?? [])],
-          commands: hostOk,
-          apps: hostApps(),
+          commands: hostOk && desk,
+          apps: hostOk && desk ? hostApps() : [],
+          prefs: prefsOk && desk,
         };
       },
       labelFor: b.labelAt ? (action, snap) => b.labelAt(action, snap, {
@@ -1418,8 +1462,13 @@ export class RunManager {
       },
       lookup: run.kb ? async (query, kind) => {
         let hits;
+        // 2026-12-26 review: a kiosk run (or a desktop run once the kiosk flag is on) searches the
+        // kiosk kinds only, never the person's notes, saved pages or extra folders
+        const kioskNow = run.profile !== 'desktop' || !stillDesktop();
+        if (kioskNow && kind !== undefined && kind !== null && !KIOSK_LOOKUP_KINDS.includes(kind)) return { ok: false, error: 'that kind is not available here' };
         try {
-          hits = run.kb.search(query, { kind, limit: 5 });
+          hits = run.kb.search(query, { kind, limit: 5, ...(kioskNow ? { kinds: KIOSK_LOOKUP_KINDS } : {}) });
+          if (kioskNow) hits = hits.filter((h) => KIOSK_LOOKUP_KINDS.includes(h.kind));
         } catch {
           return { ok: false, error: 'the knowledge base is not available' };
         }
@@ -1484,14 +1533,26 @@ export class RunManager {
       providerWait: () => {
         if (this.run === run && !run.finished) this.#setUi({ step: { n: run.step ?? 0, say: GROQ_WAIT_SAY } });
       },
+      preferences: run.preferences ?? [],
+      ...(prefsOk ? {
+        rememberPreference: (rule) => {
+          if (!stillDesktop()) return { ok: false, error: 'preferences are not kept on a kiosk' };
+          // stored as a suggestion: no prompt carries it until the person accepts it
+          const r = prefs.add(rule, { source: 'hands' });
+          if (!r.unchanged) this.#auditPreference(run, r.rule, r.replaced);
+          return { ok: true, replaced: r.replaced, unchanged: r.unchanged === true };
+        },
+      } : {}),
       // 2026-12-26 (owner): background commands and direct app launch, desktop profile only
       ...(hostOk ? {
         runCommand: async (req) => {
+          if (!stillDesktop()) return notDesktop;
           const r = await host.run(req, { signal: run.ac.signal });
           this.#auditHost(run, { kind: 'run_command', ...req }, r);
           return r;
         },
         launchApp: async (req) => {
+          if (!stillDesktop()) return notDesktop;
           const r = await host.launch(req, { signal: run.ac.signal });
           this.#auditHost(run, { kind: 'launch_app', ...req }, r);
           return r;

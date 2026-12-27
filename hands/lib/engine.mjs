@@ -51,7 +51,9 @@ import { createDesktopOpener } from './server/desktop-target.mjs';
 import { createDesktopInput, loadCalibration } from './desktop/input.mjs';
 import { hyprDispatch } from './desktop/hyprctl.mjs';
 import { createAtspi } from './desktop/atspi.mjs';
-import { openKb } from './knowledge/kb.mjs';
+import { openKb, ensureKbIndex } from './knowledge/kb.mjs';
+// 2026-12-26 (owner): preference memory, read before an app is chosen (desktop profile runs)
+import { createPreferences, PrefError } from './memory/preferences.mjs';
 import { loadDesktopApps, hintsFor } from './knowledge/hints.mjs';
 import { createMcpRegistry, serversFor } from './mcpc/registry.mjs';
 import { createExcalidrawAdapter } from './adapters/excalidraw.mjs';
@@ -84,6 +86,8 @@ export { HUB_PROGRAMS, isHubPeer } from './server/peers.mjs';
 // statically, so a release tree without them still loads (UPSTREAM.md §4). The
 // eval (eval/run.mjs, bin/hands-recipes) imports createEvalDriver from eval-driver.mjs.
 /** Act failures the brain is told about; anything else coded ends the run. */
+/** How long after start a desktop without a knowledge index starts building one (2026-12-26). */
+export const KB_BUILD_DELAY_MS = 20_000;
 const SOFT_ACT_CODES = new Set(['NO_TARGET', 'COVERED', 'INVALID_REQUEST']);
 const TARGETED = new Set(['click', 'type', 'highlight']);
 /** CSS px per scroll_at amount step on the CDP route. */
@@ -967,15 +971,20 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       erpHosts,
     },
   });
+  const kbFile = join(env.MASLOW_HANDS_STATE_DIR || join(env.XDG_STATE_HOME || join(env.HOME ?? '', '.local/state'), 'maslow-hands'), 'kb.sqlite');
   const knowledge = deps.knowledge ?? {
     open: () => {
       try {
-        return openKb({ path: join(env.MASLOW_HANDS_STATE_DIR || join(env.XDG_STATE_HOME || join(env.HOME ?? '', '.local/state'), 'maslow-hands'), 'kb.sqlite') });
+        return openKb({ path: kbFile });
       } catch {
         return null; // KB_MISSING / KB_BAD: no knowledge base
       }
     },
+    // 2026-12-26: a missing index is built once in the background (niced child), never in a run
+    ensure: () => (deps.kbBuild ?? ensureKbIndex)({ env, path: kbFile, log }),
   };
+  const preferences = deps.preferences !== undefined ? deps.preferences : createPreferences({ env, clock });
+  let kbTimer = null;
   const mcp = deps.mcp ?? (({ audience, profile, settings }) => {
     const servers = serversFor(wideSettings(settings).mcpServers, { audience, profile });
     return servers.length ? createMcpRegistry({
@@ -1099,6 +1108,7 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     access,
     grants,
     knowledge,
+    preferences,
     mcp,
     hints,
     // 2026-12-26 (owner): background commands and direct app launch; runs.mjs offers them to desktop-profile runs only
@@ -1209,6 +1219,32 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     } catch (e) {
       if (e instanceof HandsError) throw e;
       throw new HandsError('INVALID_REQUEST', safeText(e?.message ?? 'memory', 60));
+    }
+  }
+
+  /**
+   * `preferences {action}` (2026-12-26): Hub's preference list: get, set (all), add, remove, and
+   * accept / reject for a rule Hands suggested (review: a suggestion reaches no prompt until accepted).
+   */
+  function preferencesOp(req) {
+    if (!preferences) throw new HandsError('NOT_ALLOWED', 'preferences are not available');
+    try {
+      switch (req.action) {
+        case 'get': return { v: 1, rules: preferences.list() };
+        case 'set': return { v: 1, rules: preferences.set(req.rules, { source: 'user' }) };
+        case 'add': {
+          const { rule, replaced } = preferences.add({ when: req.when, use: req.use, note: req.note }, { source: 'user' });
+          return { rule, replaced, rules: preferences.list() };
+        }
+        case 'remove': return { removed: preferences.remove(req.id).id, rules: preferences.list() };
+        case 'accept': return { accepted: preferences.accept(req.id).id, rules: preferences.list() };
+        case 'reject': return { rejected: preferences.reject(req.id).id, rules: preferences.list() };
+        default: throw new HandsError('INVALID_REQUEST', 'unknown preferences action');
+      }
+    } catch (e) {
+      if (e instanceof HandsError) throw e;
+      if (e instanceof PrefError) throw new HandsError('INVALID_REQUEST', safeText(e.message, 60));
+      throw new HandsError('INTERNAL', 'preferences');
     }
   }
 
@@ -1343,6 +1379,9 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       case 'policies':
         await requirePeer(conn, 'hub', 'Hub only');
         return policiesOp(req);
+      case 'preferences':
+        await requirePeer(conn, 'hub', 'Hub only');
+        return preferencesOp(req);
       case 'connector':
         await requirePeer(conn, 'hub', 'Hub only');
         return connectorOp_(req);
@@ -1406,11 +1445,24 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
         } catch { /* nothing to clear */ }
       }
       status.update({ ...runs.statusFields(), audience: router.state().audience, operator: null, provider: providerStatus(), browser: browserState, speech: speech.view() });
+      // 2026-12-26: a desktop without a knowledge index gets one, a while after start (low priority)
+      const s0 = loadSettings().settings;
+      if (profileOf(s0, env) === 'desktop' && wideSettings(s0).knowledge.enabled && knowledge.ensure) {
+        kbTimer = setTimeout(() => {
+          kbTimer = null;
+          try {
+            knowledge.ensure();
+          } catch { /* lookup stays off */ }
+        }, deps.kbBuildDelayMs ?? KB_BUILD_DELAY_MS);
+        kbTimer.unref?.();
+      }
       await refreshBrowser({ force: true }).catch(() => {});
       server = await serve({ path: socketPath(env), handle, log });
       log.info('engine listening');
     },
     async stop() {
+      if (kbTimer) clearTimeout(kbTimer);
+      kbTimer = null;
       speech.close();
       await runs.shutdown();
       await router.close().catch(() => {});

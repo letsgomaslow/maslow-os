@@ -70,8 +70,8 @@ export const ACTION_KINDS = freeze(['click', 'type', 'key', 'scroll', 'navigate'
   'click_at', 'drag', 'press', 'type_text', 'scroll_at', 'look', 'focus_window', 'lookup', 'tool',
   // wave 3 (WAVE3.md §1.3, §1.5): open an allowed site by name or address; wait for the page
   'open_site', 'wait',
-  // 2026-12-26 (owner): desktop profile only, never a kiosk (desktop/commands.mjs)
-  'run_command', 'launch_app']);
+  // 2026-12-26 (owner): desktop profile only, never a kiosk (desktop/commands.mjs, memory/preferences.mjs)
+  'run_command', 'launch_app', 'remember_preference']);
 
 /**
  * Host kinds: a headless command and a direct app launch. Offered and allowed only on the desktop
@@ -256,6 +256,9 @@ export const OPS = freeze([
   'steer',
   // HUB-PLAN-2026-12-24 Phase 4: `listen {action}` push-to-talk, the overlay's ui connection only
   'listen',
+  // 2026-12-26 (owner), Hub only: `preferences {action:get|set|add|remove|accept|reject}` the person's
+  // preference rules; accept / reject decide on one Hands suggested (review: never used before accepted)
+  'preferences',
 ]);
 
 /** `listen.action` values: start recording, stop and use it, or throw it away. */
@@ -311,6 +314,14 @@ export const PROCEDURE_ID_RE = /^p_[0-9a-f]{12}$/;
 /** What a `memory` request may do, and what a `connector` request may do (§7). */
 export const MEMORY_ACTIONS = freeze(['list', 'save', 'discard', 'forget']);
 export const CONNECTOR_ACTIONS = freeze(['list', 'sign_in', 'sign_out']);
+/** `preferences` actions and limits (memory/preferences.mjs checks every rule again). */
+export const PREFERENCE_ACTIONS = freeze(['get', 'set', 'add', 'remove', 'accept', 'reject']);
+/** A rule's status (2026-12-26 review): one Hands suggested waits for the person to accept it. */
+export const PREFERENCE_STATUSES = freeze(['active', 'suggested']);
+export const PREFERENCE_SOURCES = freeze(['user', 'hands']);
+export const PREFERENCE_ID_RE = /^pf_[0-9a-f]{8}$/;
+const PREF_TEXT_MAX = 300;
+const PREF_RULES_MAX = 100;
 
 // ---------------------------------------------------------------- limits
 
@@ -623,6 +634,24 @@ const BODY = {
     return clean({ run, text, by: oneOf(o, 'by', STEER_BY) ?? 'cli' });
   },
   listen: (o) => ({ action: oneOf(o, 'action', LISTEN_ACTIONS, { required: true }) }),
+  preferences(o) {
+    const action = oneOf(o, 'action', PREFERENCE_ACTIONS, { required: true });
+    const rule = (r) => clean({
+      id: str(r, 'id', 11, { re: PREFERENCE_ID_RE }),
+      when: str(r, 'when', PREF_TEXT_MAX, { required: true, min: 1 }),
+      use: str(r, 'use', PREF_TEXT_MAX, { required: true, min: 1 }),
+      note: str(r, 'note', PREF_TEXT_MAX),
+      status: oneOf(r, 'status', PREFERENCE_STATUSES),
+      source: oneOf(r, 'source', PREFERENCE_SOURCES),
+    });
+    if (action === 'add') return { action, ...rule({ when: o.when, use: o.use, note: o.note }) };
+    if (action === 'remove' || action === 'accept' || action === 'reject') return { action, id: str(o, 'id', 11, { required: true, re: PREFERENCE_ID_RE }) };
+    if (action === 'set') {
+      if (!Array.isArray(o.rules) || o.rules.length > PREF_RULES_MAX) fail(`rules must be a list of at most ${PREF_RULES_MAX}`);
+      return { action, rules: o.rules.map((r) => (isObj(r) ? rule(r) : fail('each rule must be an object'))) };
+    }
+    return { action };
+  },
   connector(o) {
     const action = oneOf(o, 'action', CONNECTOR_ACTIONS, { required: true });
     const id = str(o, 'id', 24, { re: /^[a-z0-9][a-z0-9-]{0,23}$/ });

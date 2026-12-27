@@ -356,6 +356,8 @@ export function assess(action, snapshot, ctx) {
  */
 export function assessHost(action, ctx) {
   if (ctx?.profile !== 'desktop') return result('block', 'standardInput', 'desktop_only');
+  // 2026-12-26 review: the kiosk flag appeared after the run started (runs.mjs ctxFor liveProfile)
+  if (ctx.liveProfile !== undefined && ctx.liveProfile !== 'desktop') return result('block', 'standardInput', 'desktop_only');
   const mode = ctx.mode === 'guide' || ctx.settings?.mode === 'guide' ? 'guide' : ctx.mode;
   if (mode === 'guide') return result('block', 'standardInput', 'guide_mode');
   const texts = action.kind === 'run_command' ? [action.command, action.cwd] : [action.app, ...(action.args ?? [])];

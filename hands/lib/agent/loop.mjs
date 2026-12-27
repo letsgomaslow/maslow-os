@@ -106,6 +106,9 @@ const ENDING_BLOCKS = new Set([...BLOCK_ALWAYS, 'credentialEntry']);
  * 2026-12-26 (owner), desktop profile only (runs.mjs gives them nowhere else):
  * @property {(req:{command:string, cwd?:string, timeoutS:number}) => Promise<object>} [runCommand]  desktop/commands runCommand
  * @property {(req:{app:string, args:string[]}) => Promise<object>} [launchApp]  desktop/commands launchApp
+ * @property {object[]} [preferences]  the person's preference rules, read at run start (memory/preferences)
+ * @property {(rule:{when:string, use:string, note?:string}) => Promise<object>|object} [rememberPreference]
+ *   stores one rule (source hands) and logs it; offered with toolScope `prefs`
  */
 
 /**
@@ -196,9 +199,12 @@ export async function runLoop({ goal, mode, deps }) {
   const scopeNow = () => (typeof d.toolScope === 'function' ? d.toolScope() : d.toolScope) ?? {};
   const scope0 = scopeNow();
   const promptFor = (sc) => systemPrompt({ mode, appHints: d.appHints, route: sc.route, images: sc.images, windows: sc.windows, lookup: sc.lookup,
-    profile: d.profile, allowedSites: d.allowedSites?.() ?? [], open: d.open?.() === true, commands: sc.commands === true, apps: sc.apps ?? [] });
+    profile: d.profile, allowedSites: d.allowedSites?.() ?? [], open: d.open?.() === true, commands: sc.commands === true, apps: sc.apps ?? [],
+    preferences: Array.isArray(d.preferences) ? d.preferences : [], prefs: sc.prefs === true });
   let system = promptFor(scope0);
   let systemRoute = scope0.route ?? 'dom';
+  // 2026-12-26 review: the host and preference tools can go mid-run (the kiosk flag appeared); the prompt follows
+  let systemHost = `${scope0.commands === true}:${scope0.prefs === true}`;
   // R2#13: only what this mode and this audience's brain allow is offered, and only that is accepted.
   let tools = toolsFor(mode, { erp: d.erpTools === true, ...scope0, open: d.open?.() === true, profile: d.profile });
   let extraNames = new Set((scope0.extra ?? []).map((t) => t.name));
@@ -477,6 +483,24 @@ export async function runLoop({ goal, mode, deps }) {
     return r.ok ? { ok: true, note: head, data } : { ok: false, error: safeText(`${r.error}; ${head}`, 120), data };
   }
 
+  /**
+   * remember_preference (2026-12-26): no card; what it keeps is a suggestion the person accepts in
+   * Hub before any run uses it (review: preferences are never a backdoor). A dry run stores nothing.
+   */
+  async function remember(action) {
+    emit({ type: 'step', n: steps, phase: 'act', say: action.say, action: { kind: 'remember_preference', label: safeText(`${action.when} → ${action.use}`, 40) }, risk: 'auto' });
+    if (!d.rememberPreference) return { ok: false, error: 'preferences are not kept here' };
+    if (mode === 'dry_run') return { ok: true, dry_run: true, note: 'would remember it' };
+    try {
+      const r = await d.rememberPreference({ when: action.when, use: action.use, ...(action.note ? { note: action.note } : {}) });
+      return r?.ok === false ? { ok: false, error: safeText(r.error || 'not remembered', 80) }
+        : { ok: true, note: r?.unchanged ? 'that is already one of the person\'s preferences'
+          : 'suggested; the person accepts it in Hub before it is used, so do this task as asked' };
+    } catch (e) {
+      return { ok: false, error: safeText(e?.message || 'not remembered', 80) };
+    }
+  }
+
   async function erpRead(action, snapshot) {
     const a = d.assess(action, snapshot);
     stepInfo = { snapshot, assessment: a, label: null };
@@ -535,8 +559,10 @@ export async function runLoop({ goal, mode, deps }) {
         const sc = scopeNow();
         tools = toolsFor(mode, { erp: d.erpTools === true, ...sc, open: d.open?.() === true, profile: d.profile });
         extraNames = new Set((sc.extra ?? []).map((t) => t.name));
-        if ((sc.route ?? 'dom') !== systemRoute) {
+        const host = `${sc.commands === true}:${sc.prefs === true}`;
+        if ((sc.route ?? 'dom') !== systemRoute || host !== systemHost) {
           systemRoute = sc.route ?? 'dom';
+          systemHost = host;
           system = promptFor(sc);
         }
       }
@@ -583,7 +609,7 @@ export async function runLoop({ goal, mode, deps }) {
         history.push({ role: 'assistant', call: turn.call, ...(turn.reasoning ? { reasoning: turn.reasoning } : {}) });
         fromModel = true;
         callName = turn.call.name;
-        const conv = tools.some((t) => t.name === callName) ? toAction(turn.call, { extraNames, allowedSites: d.allowedSites?.() ?? [], open: d.open?.() === true })
+        const conv = tools.some((t) => t.name === callName) ? toAction(turn.call, { extraNames, allowedSites: d.allowedSites?.() ?? [], open: d.open?.() === true, profile: d.profile })
           : { error: `${safeText(callName, 30)} is not available in this mode` };
         if (conv.error) {
           lastResult = { ok: false, error: conv.error };
@@ -613,6 +639,7 @@ export async function runLoop({ goal, mode, deps }) {
         if (action.kind === 'ask') result = await ask(action, snapshot);
         else if (action.kind === 'erp_read') result = await erpRead(action, snapshot);
         else if (action.kind === 'lookup') result = await lookup(action);
+        else if (action.kind === 'remember_preference') result = await remember(action);
         else if (action.kind === 'wait') result = await wait(action);
         else if (action.kind === 'run_command' || action.kind === 'launch_app') result = await host(action, snapshot);
         else if (action.kind === 'look') {

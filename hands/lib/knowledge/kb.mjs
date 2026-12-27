@@ -181,7 +181,7 @@ export function openKb({ path = kbPath(), readOnly = true } = {}) {
   }
   const q = db.prepare(`SELECT rowid AS n, title, section, kind,
       snippet(chunks, 2, '', '', '…', 48) AS snip, bm25(chunks, 4.0, 2.0, 1.0) AS rank
-    FROM chunks WHERE chunks MATCH ? AND (? IS NULL OR kind = ?) ORDER BY rank LIMIT ?`);
+    FROM chunks WHERE chunks MATCH ? AND (? IS NULL OR kind IN (SELECT value FROM json_each(?))) ORDER BY rank LIMIT ?`);
   const byId = db.prepare('SELECT rowid AS n, title, section, kind FROM chunks WHERE rowid = ?');
 
   const toHit = (r) => ({
@@ -194,15 +194,23 @@ export function openKb({ path = kbPath(), readOnly = true } = {}) {
   });
 
   return {
-    search(query, { kind, limit = DEFAULT_LIMIT } = {}) {
+    /**
+     * `kind` one kind or any; `kinds` (2026-12-26 review: a kiosk run passes its own) the only kinds
+     * searched at all, `kind` included: a kind outside them finds nothing.
+     */
+    search(query, { kind, kinds, limit = DEFAULT_LIMIT } = {}) {
       const m = ftsQuery(query);
       if (!m) return [];
+      const allow = Array.isArray(kinds) ? kinds.filter((x) => KB_KINDS.includes(x)) : null;
       const k = KB_KINDS.includes(kind) ? kind : null;
+      if (allow && k && !allow.includes(k)) return [];
+      const want = k ? [k] : allow;
+      const list = want ? JSON.stringify(want) : null;
       const n = Math.min(MAX_LIMIT, Math.max(1, Number.isInteger(limit) ? limit : DEFAULT_LIMIT));
-      const hits = q.all(m, k, k, n).map(toHit);
-      if (k !== 'policy') {
+      const hits = q.all(m, list, list, n).map(toHit);
+      if (k !== 'policy' && (!allow || allow.includes('policy'))) {
         const seen = new Set(hits.map((h) => h.id));
-        const pol = q.all(m, 'policy', 'policy', n + POLICY_EXTRA).map(toHit).filter((h) => !seen.has(h.id));
+        const pol = q.all(m, '["policy"]', '["policy"]', n + POLICY_EXTRA).map(toHit).filter((h) => !seen.has(h.id));
         hits.push(...pol.slice(0, POLICY_EXTRA));
       }
       return hits;

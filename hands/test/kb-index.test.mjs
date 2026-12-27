@@ -85,6 +85,11 @@ test('indexKb + search: kinds, ranking, sections, snippets, skipped files, polic
   assert.ok(odooOnly.length <= 3);
   const pol = kb.search('download customer lists', { kind: 'policy' });
   assert.deepEqual(pol.map((h) => h.title), ['No customer lists leave the building']);
+  // `kinds` (a kiosk run's): only those kinds at all, a kind outside them finds nothing
+  const kioskHits = kb.search('how do I turn a quote into an invoice', { kinds: ['odoo', 'policy'] });
+  assert.ok(kioskHits.length && kioskHits.every((h) => h.kind === 'odoo' || h.kind === 'policy'));
+  assert.deepEqual(kb.search('how do I turn a quote into an invoice', { kind: 'procedure', kinds: ['odoo', 'policy'] }), []);
+  assert.ok(kb.search('download customer lists', { kinds: ['odoo'] }).every((h) => h.kind === 'odoo'), 'no policy extra outside kinds');
 
   // citations: titles come from the index by id, never from model text
   const id = pol[0].id;
