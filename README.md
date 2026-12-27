@@ -84,9 +84,9 @@ Preview images; appearance may change.
 ## Help and contributing
 
 - [Getting started](manual/02-getting-started.md)
-- [Keyboard shortcuts](manual/07-hotkeys.md)
-- [Themes](manual/06-themes.md)
-- [Compatible Omarchy commands](manual/14-omarchy-cli.md)
+- [Keyboard shortcuts](manual/10-hotkeys.md)
+- [Themes](manual/39-themes.md)
+- [Compatible Omarchy commands](manual/33-omarchy-cli.md)
 - [Report a problem](https://github.com/letsgomaslow/maslow-os/issues)
 
 Development uses three OS repositories and separate Hub source:

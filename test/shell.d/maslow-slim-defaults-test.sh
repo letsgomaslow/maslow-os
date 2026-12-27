@@ -14,13 +14,15 @@ with tempfile.TemporaryDirectory() as temp:
  home=pathlib.Path(temp)/'home'; apps=home/'.local/share/applications'; apps.mkdir(parents=True)
  existing=apps/'My Web App.desktop'; existing.write_text('[Desktop Entry]\nName=My Web App\nExec=omarchy-launch-webapp https://example.org\n')
  old=existing.read_bytes()
- mockroot=pathlib.Path(temp)/'runtime'; mockroot.mkdir(); (mockroot/'applications').symlink_to(root/'applications')
+ mockroot=pathlib.Path(temp)/'runtime'; mockroot.mkdir(); (mockroot/'applications').symlink_to(root/'applications'); (mockroot/'default').symlink_to(root/'default')
+ region=pathlib.Path(temp)/'region'; region.write_text('global\n')
  mockbin=pathlib.Path(temp)/'bin'; mockbin.mkdir()
  for name,content in {'omarchy-cmd-present':'exit 1','update-desktop-database':'exit 0'}.items():
   p=mockbin/name;p.write_text('#!/bin/bash\n'+content+'\n');p.chmod(0o755)
- env=dict(os.environ,HOME=str(home),OMARCHY_PATH=str(mockroot),PATH=str(mockbin)+':'+os.environ['PATH'])
+ env=dict(os.environ,HOME=str(home),OMARCHY_PATH=str(mockroot),OMARCHY_REGION_FILE=str(region),PATH=str(mockbin)+':'+str(root/'bin')+':'+os.environ['PATH'])
  for _ in range(2): subprocess.run(['bash',str(root/'bin/omarchy-refresh-applications')],env=env,check=True)
  assert existing.read_bytes()==old
- assert {p.name for p in apps.glob('*.desktop')}=={p.name for p in seeds}|{existing.name}
+ listed={l.split('#')[0].strip()+'.desktop' for l in (root/'default/regions/global/applications').read_text().splitlines() if l.split('#')[0].strip()}
+ assert {p.name for p in apps.glob('*.desktop')}==listed|{existing.name}
 print('ok - lean provisioning preserves existing webapps, repeats without reseeding, and retains infrastructure')
 PY

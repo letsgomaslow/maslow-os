@@ -11,7 +11,7 @@ usage() {
 Usage: omarchy-provision-first-run [--force]
 
 Run first-login user setup and notification hooks. By default this only runs
-once per user. Use --force to rerun the full sequence and refresh user setup.
+once per user.
 USAGE
 }
 
@@ -39,7 +39,12 @@ done
 state_dir=~/.local/state/omarchy
 FIRST_RUN_DONE="first-run-user"
 if omarchy-done check "$FIRST_RUN_DONE" && (( force == 0 )); then
-  echo "First-run already complete (rerun with --force to refresh)."
+  recovery_key_file="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/disk-recovery-key"
+  if [[ -f $recovery_key_file && ! -L $recovery_key_file && -s $recovery_key_file ]]; then
+    omarchy-notification-wait || true
+    bash "$OMARCHY_PATH/install/user/first-run/disk-recovery-key.sh" || true
+  fi
+  echo "First-run already complete."
   exit 0
 fi
 
@@ -93,19 +98,38 @@ fi
 
 run_first_run_step core "enable user systemd units" \
   bash "$OMARCHY_PATH/install/user/first-run/enable-user-units.sh"
+# Finalization ran it too, maybe without a session; the platform finishes what
+# needs one here.
+run_first_run_step core "run the platform's user setup" \
+  omarchy-lifecycle-dispatch setup-user
+run_first_run_step optional "set up the TPM SSH agent" \
+  bash "$OMARCHY_PATH/install/user/first-run/ssh-agent.sh"
 run_first_run_step optional "set GNOME theme" \
   bash "$OMARCHY_PATH/install/user/first-run/gnome-theme.sh"
 run_first_run_step optional "set GTK primary paste" \
   bash "$OMARCHY_PATH/install/user/first-run/gtk-primary-paste.sh"
+run_first_run_step optional "hide GTK window buttons" \
+  bash "$OMARCHY_PATH/install/user/first-run/gtk-window-buttons.sh"
 run_first_run_step optional "apply speaker tuning" \
   bash "$OMARCHY_PATH/install/user/first-run/audio-tuning.sh"
+run_first_run_step optional "apply camera tuning" \
+  bash "$OMARCHY_PATH/install/user/first-run/camera-tuning.sh"
+# The root image sets the theme before there is an ESP to put its colors on, so
+# the boot splash and login screen take them from here on. Not a step: a failure
+# shouldn't rerun first-run, and the next theme change tries again.
+omarchy-theme-set-splash || log_first_run "Could not color the boot splash, login screen, and shutdown icon"
 
 omarchy-notification-wait || log_first_run "Timed out waiting for notification service; continuing"
+# Superwhisper places its bar panel through the shell, so it waits for it too.
+run_first_run_step optional "configure Superwhisper dictation" \
+  bash "$OMARCHY_PATH/install/user/first-run/superwhisper.sh"
 # Each send returns only once the server has taken the toast, so sending in
 # order is enough to stack them newest-on-top.
 run_first_run_step optional "show welcome notification" \
   bash "$OMARCHY_PATH/install/user/first-run/welcome.sh"
-run_first_run_step optional "schedule Wi-Fi/update notifications" \
+run_first_run_step optional "show disk recovery key notification" \
+  bash "$OMARCHY_PATH/install/user/first-run/disk-recovery-key.sh"
+run_first_run_step optional "schedule Wi-Fi, agent and fingerprint notifications" \
   bash "$OMARCHY_PATH/install/user/first-run/wifi.sh"
 
 if (( first_run_core_failed == 0 )); then
@@ -119,7 +143,7 @@ if (( first_run_core_failed == 0 )); then
   else
     mkdir -p "$MASLOW_STATE_DIR"
     printf 'Optional Maslow OS setup needs attention. See %s\n' "$FIRST_RUN_LOG" >"$PENDING_FILE"
-    omarchy-notification-send "Finish Maslow OS setup" \
+    omarchy-notification-send "$(omarchy-i18n maslowSetup.finish)" \
       "One or more optional setup steps can be retried." -u normal \
       --exec omarchy-launch-floating-terminal-with-presentation omarchy-setup-finish || true
   fi
@@ -127,7 +151,7 @@ else
   mkdir -p "$MASLOW_STATE_DIR"
   printf 'Core Maslow OS setup failed. See %s\n' "$FIRST_RUN_LOG" >"$PENDING_FILE"
   log_first_run "Core first-run setup failed; first-run will retry next login"
-  omarchy-notification-send "Finish Maslow OS setup" \
+  omarchy-notification-send "$(omarchy-i18n maslowSetup.finish)" \
     "A required setup step failed. Open the recovery flow for details." -u critical \
     --exec omarchy-launch-floating-terminal-with-presentation omarchy-setup-finish || true
   exit 1

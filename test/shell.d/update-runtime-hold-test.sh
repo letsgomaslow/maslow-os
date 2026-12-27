@@ -23,7 +23,15 @@ printf '%s\n' "${MASLOW_ALLOW_RUNTIME_UPDATE:-unset}"
 STUB
 cat >"$test_tmp/bin/pacman" <<'STUB'
 #!/bin/bash
+# No package is installed here, so queries (such as the Pinta check) find nothing.
+[[ ${1:-} == -Q ]] && exit 1
 printf '%s\n' "$*" >>"$TEST_LOG"
+STUB
+# omarchy-update-pacman runs pacman in a PID 1 scope; the fixture runs it directly.
+cat >"$test_tmp/bin/systemd-run" <<'STUB'
+#!/bin/bash
+while [[ ${1:-} == --* ]]; do shift; done
+exec "$@"
 STUB
 cat >"$test_tmp/bin/omarchy-hook" <<'STUB'
 #!/bin/bash
@@ -69,9 +77,10 @@ grep -Fx -- '-Syu --noconfirm --ignore omarchy,omarchy-settings,omarchy-dev,omar
 pass "normal Maslow update keeps dependency upgrades and ignores runtime packages"
 
 grep -Fq 'pacman -Syu "${runtime_hold_args[@]}" --overwrite' "$ROOT/bin/omarchy-update-system-pkgs" || fail "interactive conflict retry omits the runtime hold"
-grep -Fq 'pacman -Syyuu --noconfirm "${runtime_hold_args[@]}"' "$ROOT/bin/omarchy-refresh-pacman" || fail "pacman refresh omits the runtime hold"
+grep -Fq 'omarchy-update-pacman -Syyuu --noconfirm "${options[@]}" "${runtime_hold_args[@]}" "${held_filtered_targets[@]}"' "$ROOT/bin/omarchy-refresh-pacman" || fail "pacman refresh omits the runtime hold"
+grep -Fq 'omarchy-update-runtime-guard filter-packages "${targets[@]}"' "$ROOT/bin/omarchy-refresh-pacman" || fail "pacman refresh targets a held runtime package"
 grep -Fq 'omarchy-update-runtime-guard filter-packages "${packages[@]}"' "$ROOT/bin/omarchy-reinstall-pkgs" || fail "default reinstall can explicitly override the runtime hold"
-grep -Fq 'pacman -Syu --noconfirm --needed "${runtime_hold_args[@]}" "${packages[@]}"' "$ROOT/bin/omarchy-reinstall-pkgs" || fail "default reinstall rediscovers held runtime upgrades"
+grep -Fq 'omarchy-update-pacman -Syu --noconfirm --ask 4 --needed "${runtime_hold_args[@]}" "${packages[@]}"' "$ROOT/bin/omarchy-reinstall-pkgs" || fail "default reinstall rediscovers held runtime upgrades"
 pass "conflict retry, pacman refresh, and reinstall paths retain the hold"
 
 filtered=$(run_maslow omarchy-update-runtime-guard filter-packages linux omarchy bitwarden omarchy-settings-dev)

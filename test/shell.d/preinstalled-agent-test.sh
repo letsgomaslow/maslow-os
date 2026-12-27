@@ -31,9 +31,11 @@ function run(script, extra = {}, setup = prelude) {
 }
 function calls() { return fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '' }
 function wrapper(id) { return path.join(home, '.local/bin', id) }
+// The exact download-on-launch wrapper older omarchy-mise-install releases
+// wrote; the engine's current omarchy-mise-install only removes it.
 function seedWrapper(id) {
-  const result = spawnSync('bash', [path.join(root, 'bin/omarchy-mise-install'), id], {env: {...process.env, HOME: home}, encoding: 'utf8'})
-  assertEqual(result.status, 0, 'existing upstream lazy-wrapper generator runs in isolated home')
+  fs.mkdirSync(path.dirname(wrapper(id)), {recursive: true})
+  fs.writeFileSync(wrapper(id), `#!/bin/bash\nexport MISE_MINIMUM_RELEASE_AGE=0\nmise use -g --quiet "${id}" || exit 1\nexec mise x "${id}" -- "${id}" "$@"\n`, {mode: 0o755})
 }
 try {
   for (const [id, pkg] of [['codex', 'openai-codex-bin'], ['claude', 'claude-code'], ['hermes', 'hermes-agent']]) {
@@ -99,7 +101,7 @@ omarchy-install-hermes-cli() { printf 'unexpected Hermes installer\\n' >>"$TEST_
   assertEqual(leaf.status, 0, 'user finalization tolerates missing core packages without downloads')
   assert(!calls().includes('stub codex') && !calls().includes('stub claude'), 'core tools have no lazy fallback in user finalization')
   assert(!calls().includes('unexpected Hermes installer') && !calls().includes('stub hermes'), 'user finalization never creates or probes a lazy Hermes installation')
-  assert(calls().includes('stub crush\n') && calls().includes('stub github:OpenRouterLabs/ori-releases ori\n'), 'optional agent stubs retain existing behavior')
+  assert(!calls().includes('stub '), 'optional agents are packages now, so user finalization writes no download-on-launch stubs')
   assertEqual(fs.readFileSync(wrapper('codex'), 'utf8'), original, 'missing-package user finalization does not touch an existing executable')
   assert(fs.existsSync(path.join(packageBin, 'codex')) && fs.existsSync(path.join(packageBin, 'claude')), 'preparation leaves packaged tools installed')
   for (const pkg of ['bitwarden', 'openai-codex-bin', 'claude-code', 'hermes-agent']) {

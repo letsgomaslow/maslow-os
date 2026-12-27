@@ -1,6 +1,8 @@
 ---
 name: maslow-os
-description: Use for questions about Maslow OS identity, support, setup, accessibility, AI onboarding, and its relationship to the Omarchy engine.
+description: >
+  Use for questions about Maslow OS identity, support, setup, accessibility,
+  AI onboarding, and its relationship to the Omarchy engine.
 ---
 
 # Maslow OS Skill
