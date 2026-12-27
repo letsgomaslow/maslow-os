@@ -48,10 +48,11 @@ echo "systemd-run --user --scope works from a user service"
 # replaces an operator dir and expects it to read as a different one), so put
 # a tmpfs on /tmp as Arch does, carrying over what is already there.
 if [[ $(findmnt -no FSTYPE /tmp || true) != tmpfs ]]; then
-  sudo install -d -m 0700 /mnt/hands-tmp
-  sudo mount -t tmpfs -o mode=1777,nosuid,nodev,size=4g tmpfs /mnt/hands-tmp
-  sudo cp -a /tmp/. /mnt/hands-tmp/
-  sudo mount --move /mnt/hands-tmp /tmp
+  saved=$(sudo mktemp -d /var/tmp/hands-tmp.XXXXXX)
+  sudo cp -a /tmp/. "$saved/"
+  sudo mount -t tmpfs -o mode=1777,nosuid,nodev,size=4g tmpfs /tmp
+  sudo cp -a "$saved/." /tmp/
+  sudo rm -rf "$saved"
 fi
 findmnt /tmp
 

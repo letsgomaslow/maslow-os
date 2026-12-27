@@ -45,8 +45,13 @@ jobs:
               git openssh gawk bc diffutils desktop-file-utils file findutils \
               fontconfig ttf-jetbrains-mono glib2 imagemagick iproute2 jq \
               libxkbcommon lua moreutils nodejs procps-ng python ripgrep rsync \
-              sudo util-linux which \
+              sudo util-linux which qt6-declarative \
               uv portaudio libsndfile
+            # Maslow OS desktops run en_US.UTF-8; theme-install-guards-test
+            # checks the theme-name allowlist under it.
+            echo 'en_US.UTF-8 UTF-8' >/etc/locale.gen
+            locale-gen
+            locale -a
       - checkout
       - run:
           name: Check out downstream package and installer fixtures
