@@ -856,3 +856,15 @@ test('manifest: the packaged id, a service entry point the shell accepts', () =>
   assert.ok(!/"kiosk\.hands-overlay(\/orb-bridge)?"/.test(svc), 'Service.qml names no id literally');
   assert.match(svc, /pluginId: P\.pluginIdFor\(Qt\.resolvedUrl\("\."\)\)/);
 });
+
+test('overlay loads on a shell without qs.Commons IpcRegistry/ShellIpc (maslow-os main before quattro)', () => {
+  // The full check is `NO_SHELL_IPC=1 sh test/overlay-qml/run.sh`; this keeps the source shape.
+  const code = (name) => readFileSync(join(PLUGIN, name), 'utf8').split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+  for (const name of readdirSync(PLUGIN).filter((f) => f.endsWith('.qml'))) {
+    const src = code(name);
+    assert.ok(!/^\s*ShellIpc\s*\{/m.test(src), `${name}: no ShellIpc type (IpcHandler instead)`);
+    assert.ok(!/^import qs\.Commons\s*$/m.test(src), `${name}: qs.Commons only as a namespace`);
+    assert.ok(!/Commons\.IpcRegistry\.\w+\(/.test(src), `${name}: the registry only through shellIpc()`);
+  }
+  assert.match(code('Service.qml'), /typeof r\.register === "function"/);
+});

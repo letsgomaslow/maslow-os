@@ -3,7 +3,6 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Hyprland
-import qs.Commons
 import qs.Commons as Commons
 import "Protocol.js" as P
 
@@ -101,15 +100,29 @@ Item {
   }
   // Found by the orb in the shell's handler list. Disabled, under its own target: IpcRegistry.call()
   // and handlerFor() skip it and qs ipc never sees it, so no other process can reach the bridge.
-  // (A property on the ShellIpc below would do the same job but makes quickshell warn about a
+  // (A property on the IPC handler below would do the same job but makes quickshell warn about a
   // type it cannot send over IPC, on every load.)
   readonly property QtObject orbSlot: QtObject {
     readonly property bool enabled: false
     readonly property string target: P.orbBridgeTarget(root.pluginId)
     readonly property QtObject bridge: orbBridge
   }
-  Component.onCompleted: Commons.IpcRegistry.register(root.orbSlot)
-  Component.onDestruction: Commons.IpcRegistry.unregister(root.orbSlot)
+  // qs.Commons IpcRegistry and ShellIpc exist only in newer shells (upstream quattro, and the
+  // installed candidate). A shell without them must still load this overlay: Allow/Cancel is
+  // touch-only and lives here. So the registry is used only when it is there (shellIpc()), and the
+  // development IPC below is a plain IpcHandler, which qs ipc reaches on every shell.
+  function shellIpc() {
+    var r = Commons.IpcRegistry
+    return r && typeof r.register === "function" && typeof r.call === "function" ? r : null
+  }
+  Component.onCompleted: {
+    var r = shellIpc()
+    if (r) { r.register(root.orbSlot); r.register(devIpc) }
+  }
+  Component.onDestruction: {
+    var r = shellIpc()
+    if (r) { r.unregister(devIpc); r.unregister(root.orbSlot) }
+  }
 
   readonly property bool orbLinked: orbBridge.orbAttached && orbBridge.connected
   readonly property var orbClaims: orbLinked ? P.cleanClaims(orbBridge.orbClaims) : []
@@ -446,7 +459,8 @@ Item {
   function pollKeyboard() {
     var s = null
     try {
-      var r = Commons.IpcRegistry.call("kiosk.keyboard", "status", [])
+      var reg = shellIpc()
+      var r = reg ? reg.call("kiosk.keyboard", "status", []) : null
       if (r && r.ran) s = JSON.parse(r.output)
     } catch (e) {
       s = null
@@ -464,7 +478,10 @@ Item {
   }
 
   // --- IPC (development checks) ----------------------------------------------------
-  ShellIpc {
+  // An IpcHandler (qs ipc), also put in the shell's IpcRegistry when it has one (as ShellIpc does)
+  // so omarchy-shell answers it over the shell's own socket there.
+  IpcHandler {
+    id: devIpc
     target: root.pluginId
     function fixture(json: string): string { return link.applyFixture(json) }
     function clear(): void { link.clearFixture() }
