@@ -93,6 +93,8 @@ fi
 
 run_first_run_step core "enable user systemd units" \
   bash "$OMARCHY_PATH/install/user/first-run/enable-user-units.sh"
+run_first_run_step optional "turn on Maslow Hands" \
+  bash "$OMARCHY_PATH/install/user/first-run/enable-maslow-hands.sh"
 run_first_run_step optional "set GNOME theme" \
   bash "$OMARCHY_PATH/install/user/first-run/gnome-theme.sh"
 run_first_run_step optional "set GTK primary paste" \
