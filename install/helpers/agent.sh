@@ -14,6 +14,20 @@ omarchy_agent_resolve() {
   agy | antigravity | antigravity-cli | gemini | gemini-cli) OMARCHY_AGENT_ID="agy"; OMARCHY_AGENT_NAME="Antigravity"; OMARCHY_AGENT_PACKAGE="antigravity-cli" ;;
   hermes) OMARCHY_AGENT_ID="hermes"; OMARCHY_AGENT_NAME="Hermes"; OMARCHY_AGENT_PACKAGE="hermes" ;;
   copilot | github-copilot) OMARCHY_AGENT_ID="copilot"; OMARCHY_AGENT_NAME="GitHub Copilot"; OMARCHY_AGENT_PACKAGE="copilot" ;;
+  # Agents the engine added later; it installs them as packages through
+  # omarchy-install-ai-cli. Listed here so Maslow's permission confirmation
+  # covers their autonomous launch modes too.
+  openclaw) OMARCHY_AGENT_ID="openclaw"; OMARCHY_AGENT_NAME="OpenClaw"; OMARCHY_AGENT_PACKAGE="openclaw" ;;
+  cursor | cursor-agent) OMARCHY_AGENT_ID="cursor-agent"; OMARCHY_AGENT_NAME="Cursor CLI"; OMARCHY_AGENT_PACKAGE="cursor-cli" ;;
+  muse | muse-code | musecode) OMARCHY_AGENT_ID="muse"; OMARCHY_AGENT_NAME="Muse Code"; OMARCHY_AGENT_PACKAGE="muse" ;;
+  kimi | kimi-code) OMARCHY_AGENT_ID="kimi"; OMARCHY_AGENT_NAME="Kimi"; OMARCHY_AGENT_PACKAGE="kimi" ;;
+  qwen | qwen-code) OMARCHY_AGENT_ID="qwen"; OMARCHY_AGENT_NAME="Qwen Code"; OMARCHY_AGENT_PACKAGE="qwen" ;;
+  dsh | deepseek | deepseek-harness) OMARCHY_AGENT_ID="dsh"; OMARCHY_AGENT_NAME="DeepSeek Harness"; OMARCHY_AGENT_PACKAGE="dsh" ;;
+  mcode | minimax-code | minimax) OMARCHY_AGENT_ID="mcode"; OMARCHY_AGENT_NAME="MiniMax Code"; OMARCHY_AGENT_PACKAGE="mcode" ;;
+  freebuff) OMARCHY_AGENT_ID="freebuff"; OMARCHY_AGENT_NAME="Freebuff"; OMARCHY_AGENT_PACKAGE="freebuff" ;;
+  kilo | kilocode | kilo-code) OMARCHY_AGENT_ID="kilo"; OMARCHY_AGENT_NAME="Kilo"; OMARCHY_AGENT_PACKAGE="kilo" ;;
+  devin | devin-cli) OMARCHY_AGENT_ID="devin"; OMARCHY_AGENT_NAME="Devin CLI"; OMARCHY_AGENT_PACKAGE="devin" ;;
+  amp | ampcode) OMARCHY_AGENT_ID="amp"; OMARCHY_AGENT_NAME="Amp"; OMARCHY_AGENT_PACKAGE="amp" ;;
   *) return 1 ;;
   esac
   case "$OMARCHY_AGENT_ID" in
@@ -179,6 +193,17 @@ omarchy_agent_launch_mode() {
   omp) printf '%s' "omp:--auto-approve" ;;
   ori) printf '%s' "ori:code" ;;
   pi) printf '%s' "pi:interactive" ;;
+  openclaw) printf '%s' "openclaw:--tui" ;;
+  cursor-agent) printf '%s' "cursor-agent:--yolo --trust" ;;
+  muse) printf '%s' "muse:--approval-mode=never" ;;
+  kimi) printf '%s' "kimi:--yolo" ;;
+  qwen) printf '%s' "qwen:--yolo" ;;
+  dsh) printf '%s' "dsh:DSH_PERMISSION_MODE=danger-full-access" ;;
+  mcode) printf '%s' "mcode:interactive" ;;
+  freebuff) printf '%s' "freebuff:interactive" ;;
+  kilo) printf '%s' "kilo:--auto" ;;
+  devin) printf '%s' "devin:--permission-mode=dangerous" ;;
+  amp) printf '%s' "amp:--dangerously-allow-all" ;;
   *) return 1 ;;
   esac
 }

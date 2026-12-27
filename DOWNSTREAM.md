@@ -30,7 +30,10 @@ Only curated user-visible product identity is changed. Documentation should desc
 4. Persistent Reduced Motion toggle and instant theme-background application.
 5. Brand, accessibility, compatibility, and generated-asset validation.
 6. Downstream package metadata and x86_64 installer wiring in sibling repositories.
-7. Factory-reset ESP resolution for UUID, label, partition UUID, and partition label sources.
+7. Factory-reset ESP resolution for UUID, label, partition UUID, and partition label sources (upstream's `omarchy-boot-partitions` covers this since the December 2026 quattro sync).
+8. Icon font: the Maslow mark keeps private glyph U+E90B, and upstream's Perplexity mark moves to U+E9FE.
+9. The engine's native dock (`omarchy.dock`) is deferred while omadock or the App Launcher is configured, and web-app hotkeys follow `omarchy_seeded_webapp_bindings`. Maslow ships no seeded web apps.
+10. Agent launches go through the Maslow per-agent permission confirmation (`omarchy-agent-trust`), and package-managed Maslow plugins load from `/usr/share/maslow/plugins`.
 
 ## Release policy
 

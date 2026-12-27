@@ -17,8 +17,17 @@ STUB
 
 # The first -Syu stalls on a download, like pkgs.omarchy.org did on the Lenovo
 # (2026-10-10). Later attempts succeed unless STILL_STALLED is set.
+# omarchy-update-pacman runs pacman in a PID 1 scope; the fixture runs it directly.
+cat >"$stub_bin/systemd-run" <<'STUB'
+#!/bin/bash
+while [[ ${1:-} == --* ]]; do shift; done
+exec "$@"
+STUB
+
 cat >"$stub_bin/pacman" <<'STUB'
 #!/bin/bash
+# No package is installed here, so queries (such as the Pinta check) find nothing.
+[[ ${1:-} == -Q ]] && exit 1
 attempt=$(($(cat "$PACMAN_ATTEMPTS") + 1))
 echo "$attempt" >"$PACMAN_ATTEMPTS"
 echo "$*" >>"$PACMAN_ARGS"
@@ -36,7 +45,7 @@ echo "conflict handler ran" >>"$PACMAN_ARGS"
 exit 1
 STUB
 
-chmod +x "$stub_bin/sudo" "$stub_bin/pacman" "$stub_bin/omarchy-update-system-pkgs-when-conflicted"
+chmod +x "$stub_bin/sudo" "$stub_bin/systemd-run" "$stub_bin/pacman" "$stub_bin/omarchy-update-system-pkgs-when-conflicted"
 
 product="$test_tmp/product.json"
 echo '{"product":{"id":"maslow-os"}}' >"$product"

@@ -209,7 +209,7 @@ Panel {
 
         PanelHero {
           width: parent.width
-          title: "Trackpad"
+          title: I18n.t("trackpad.title")
           meta: root.status.enabled ? "On" : "Off"
           foreground: root.foreground
           fontFamily: root.fontFamily
@@ -246,7 +246,7 @@ Panel {
           visible: root.status.enabled === false
           width: parent.width
           textFormat: Text.PlainText
-          text: "The trackpad is off. To turn it back on without a mouse, press Super + Ctrl + H, then choose Touchpad."
+          text: I18n.t("trackpad.offHint")
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
@@ -333,7 +333,7 @@ Panel {
             PanelSectionHeader {
               id: speedLabel
               anchors.left: parent.left
-              text: "POINTER SPEED"
+              text: I18n.t("trackpad.pointerSpeed")
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -448,7 +448,7 @@ Panel {
           Text {
             width: parent.width
             textFormat: Text.PlainText
-            text: "The number is how many fingers to use. Change these in Settings, with the mouse or with the arrow keys and Enter."
+            text: I18n.t("trackpad.fingersHint")
             color: root.foreground
             opacity: 0.85
             font.family: root.fontFamily

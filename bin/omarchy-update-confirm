@@ -17,7 +17,7 @@ gum style --border normal --padding "1 2" \
 
 echo
 
-if ! gum confirm "Continue with Maslow OS Update?"; then
+if ! gum confirm --affirmative "$(omarchy-i18n common.yes)" --negative "$(omarchy-i18n common.no)" "Continue with Maslow OS Update?"; then
   echo "Maslow OS Update canceled"
   exit 1
 fi

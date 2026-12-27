@@ -1,137 +1,37 @@
 #!/bin/bash
 
-# omarchy:summary=Launch the Omarchy screensaver in the default terminal on the system with the correct font configuration.
+# omarchy:summary=Launch the Omarchy screensaver on every display.
+# omarchy:args=[force] [options]
 
-# Exit early if screensaver is already running
-pgrep -f '[o]rg.omarchy.screensaver' && exit 0
+native=/usr/lib/omarchy-screensaver/omarchy-screensaver
+screensaver=$(omarchy-screensaver-current)
 
-# Allow screensaver to be turned off but also force started
-if omarchy-toggle-enabled screensaver-off && [[ $1 != "force" ]]; then
-  exit 1
+# Options are Terminal Effects' own, so asking for any asks for it.
+options=("$@")
+[[ ${1:-} == "force" ]] && options=("${@:2}")
+
+held_off() {
+  [[ $1 != "force" ]] && { omarchy-toggle-enabled screensaver-off || [[ $(omarchy-shell lock isLocked 2>/dev/null) == "true" ]]; }
+}
+
+# Terminal Effects draws itself, and decides for itself whether it may start.
+# It also stands in on a machine with no GPU to draw the others with: drawn on
+# the CPU, they would cost what a screensaver is not allowed to.
+if [[ $screensaver == "terminal-effects" ]] || (( ${#options[@]} > 0 )) || omarchy-hw-software-rendering; then
+  exec "$native" "$@"
+elif ! held_off "$1"; then
+  # The lock Terminal Effects takes, so only one screensaver of either kind
+  # runs. It is held here alone, so it is free the moment it is let go.
+  exec 9>>"$XDG_RUNTIME_DIR/omarchy-screensaver.lock"
+
+  if flock -n 9; then
+    omarchy-screensaver-run "$screensaver" 9>&-
+
+    # One that cannot be shown, because it is broken, gives way to Terminal
+    # Effects. One that was dismissed or stopped does not.
+    if (( $? == 1 )); then
+      exec 9>&-
+      exec "$native" "$@"
+    fi
+  fi
 fi
-
-focused=$(omarchy-hyprland-monitor-focused)
-terminal=$(xdg-terminal-exec --print-id)
-artwork="$HOME/.config/omarchy/branding/screensaver.txt"
-
-# The screensaver is full-screen, but a terminal's cell size still determines
-# whether its artwork fits. Keep the familiar 18pt treatment where it fits and
-# reduce it only for the current monitor and the user's actual artwork.
-# Hyprland reports physical pixels while terminal windows use logical pixels.
-readonly SCREEN_SAVER_FONT_SIZE=18
-readonly SCREEN_SAVER_MIN_FONT_SIZE=1
-readonly SCREEN_SAVER_MARGIN=32
-
-# The launcher can be started from an SSH session with LC_ALL=C. In that locale
-# wc cannot measure the block-art's display width, so pin its UTF-8 treatment.
-artwork_columns=$(LC_ALL=C.UTF-8 wc -L <"$artwork" 2>/dev/null || true)
-artwork_rows=$(awk 'END { print NR }' "$artwork" 2>/dev/null || true)
-
-if [[ ! $artwork_columns =~ ^[0-9]+$ ]] || ((artwork_columns <= 0)); then
-  artwork_columns=1
-fi
-
-if [[ ! $artwork_rows =~ ^[0-9]+$ ]] || ((artwork_rows <= 0)); then
-  artwork_rows=1
-fi
-
-case $terminal in
-*Alacritty* | *ghostty* | *foot* | *kitty*) ;;
-*)
-  omarchy-notification-send -g ✋ "Screensaver only runs in Alacritty, Foot, Ghostty, or Kitty"
-  exit 1
-  ;;
-esac
-
-hypr_focus_monitor() {
-  hyprctl dispatch "hl.dsp.focus({ monitor = \"$1\" })" >/dev/null 2>&1 || hyprctl dispatch focusmonitor "$1" >/dev/null
-}
-
-hypr_exec() {
-  local command
-  printf -v command '%q ' "$@"
-
-  hyprctl dispatch "hl.dsp.exec_cmd([[$command]])" >/dev/null 2>&1 || hyprctl dispatch exec -- bash -lc "$command" >/dev/null
-}
-
-screensaver_font_size() {
-  local monitor=$1 logical_width logical_height width_size height_size size
-
-  read -r logical_width logical_height < <(
-    jq -r '
-      (.transform // 0) as $transform |
-      [
-        ((if ($transform % 2) == 1 then .height else .width end) / .scale | floor),
-        ((if ($transform % 2) == 1 then .width else .height end) / .scale | floor)
-      ] | @tsv
-    ' <<<"$monitor"
-  )
-
-  [[ $logical_width =~ ^[0-9]+$ && $logical_height =~ ^[0-9]+$ ]] || {
-    printf '%s\n' "$SCREEN_SAVER_FONT_SIZE"
-    return
-  }
-
-  # JetBrains Mono's advance is about 0.8 times its configured size and a line
-  # is about twice that size. Reserve a small edge margin so the artwork
-  # does not land on the terminal edge when rounding differs by backend.
-  logical_width=$((logical_width - SCREEN_SAVER_MARGIN))
-  logical_height=$((logical_height - SCREEN_SAVER_MARGIN))
-  ((logical_width > 0 && logical_height > 0)) || {
-    printf '%s\n' "$SCREEN_SAVER_MIN_FONT_SIZE"
-    return
-  }
-
-  width_size=$((logical_width * 5 / (artwork_columns * 4)))
-  height_size=$((logical_height / (artwork_rows * 2)))
-  size=$width_size
-  ((height_size < size)) && size=$height_size
-  ((size > SCREEN_SAVER_FONT_SIZE)) && size=$SCREEN_SAVER_FONT_SIZE
-  ((size < SCREEN_SAVER_MIN_FONT_SIZE)) && size=$SCREEN_SAVER_MIN_FONT_SIZE
-  printf '%s\n' "$size"
-}
-
-SOCKET="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
-
-# Open Hyprland's event stream before spawning anything, so a terminal that maps
-# quickly can't emit its openwindow event before we are listening for it.
-exec {events}< <(socat -U - "UNIX-CONNECT:$SOCKET")
-
-# hypr_exec is async and a new window maps on whatever monitor is focused at that
-# moment. Block until this monitor's screensaver actually opens before moving
-# focus on -- otherwise slow-starting terminals all pile onto the last monitor.
-# The deadline is a safety net in case the window never appears.
-wait_for_screensaver_window() {
-  local line deadline=$((SECONDS + 5))
-  while ((SECONDS < deadline)) && IFS= read -r -t $((deadline - SECONDS)) -u "$events" line; do
-    [[ $line == openwindow\>\>*,org.omarchy.screensaver,* ]] && return 0
-  done
-}
-
-monitors=$(hyprctl monitors -j)
-
-while IFS= read -r m; do
-  monitor=$(jq -ce --arg name "$m" 'first(.[] | select(.name == $name))' <<<"$monitors")
-  font_size=$(screensaver_font_size "$monitor")
-
-  hypr_focus_monitor "$m"
-
-  case $terminal in
-  *Alacritty*)
-    hypr_exec alacritty --class=org.omarchy.screensaver --config-file "$OMARCHY_PATH/default/alacritty/screensaver.toml" --option "font.size=$font_size" -e omarchy-screensaver
-    ;;
-  *ghostty*)
-    hypr_exec ghostty --class=org.omarchy.screensaver --config-file="$OMARCHY_PATH/default/ghostty/screensaver" --font-size="$font_size" -e omarchy-screensaver
-    ;;
-  *foot*)
-    hypr_exec foot --app-id=org.omarchy.screensaver --config="$OMARCHY_PATH/default/foot/screensaver.ini" --font="JetBrainsMono Nerd Font:size=$font_size" -e omarchy-screensaver
-    ;;
-  *kitty*)
-    hypr_exec kitty --class=org.omarchy.screensaver --override "font_size=$font_size" --override window_padding_width=0 -e omarchy-screensaver
-    ;;
-  esac
-
-  wait_for_screensaver_window
-done < <(jq -r '.[].name' <<<"$monitors")
-
-hypr_focus_monitor "$focused"

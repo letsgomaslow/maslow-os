@@ -19,4 +19,8 @@ cmp -s "$installed_logo" "$source_logo" && exit 0
 cmp -s "$installed_logo" "$packaged_logo" || exit 0
 cmp -s "$source_logo" "$packaged_logo" && exit 0
 
+# The engine replaced SDDM and Plymouth with greetd and its own boot splash
+# and dropped this helper; a system without it has nothing to repair here.
+command -v omarchy-plymouth-set-by-theme >/dev/null || exit 0
+
 omarchy-plymouth-set-by-theme maslow-dark

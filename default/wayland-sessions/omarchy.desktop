@@ -1,6 +1,6 @@
 [Desktop Entry]
-Name=Maslow OS (Hyprland uwsm)
-Comment=Maslow OS session powered by Omarchy and managed by uwsm
-Exec=uwsm start -g -1 -e -D Hyprland hyprland.desktop
-TryExec=uwsm
+Name=Maslow OS (Hyprland)
+Comment=Maslow OS session powered by Omarchy
+Exec=omarchy-system-session start
+TryExec=omarchy-system-session
 Type=Application

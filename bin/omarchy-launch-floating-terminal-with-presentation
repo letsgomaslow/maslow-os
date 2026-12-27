@@ -3,10 +3,6 @@
 # omarchy:summary=Launch a floating terminal with the Maslow OS presentation wrapper
 # omarchy:args=<command>
 
-# Export the current theme's gum styling so gum widgets match the active theme
-# even after a theme switch (the inherited environment is captured at login).
-source omarchy-restart-gum
-
 if (( $# == 0 )); then
   echo "Usage: omarchy-launch-floating-terminal-with-presentation <command>" >&2
   exit 2
@@ -22,4 +18,4 @@ else
 fi
 presentation_script="omarchy-show-logo; $command; status=\$?; omarchy-show-result \"\$status\"; exit \"\$status\""
 
-exec setsid uwsm-app -- xdg-terminal-exec --app-id=org.omarchy.terminal --title="Maslow OS" -e bash -c "$presentation_script"
+exec setsid omarchy-launch-app -p OOMPolicy=continue -- xdg-terminal-exec --app-id=org.omarchy.terminal --title="Maslow OS" -e bash -c "$presentation_script"
