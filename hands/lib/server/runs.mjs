@@ -21,7 +21,7 @@ import {
   ERROR_CODES, QUESTION_FIXED_OPTIONS, QUESTION_TITLES, newRunId, newNonce,
   DEFAULT_GLIDE_MS, GLIDE_SETTLE_MS, PIXEL_KINDS, PROVIDER_INFO, VOICE_AREAS_MAX_AGE_MS,
 } from '../protocol.mjs';
-import { VOICE_MAX, TOUCH_ONLY, erpTierOk } from '../risk/floor.mjs';
+import { VOICE_MAX, TOUCH_ONLY, erpTierOk, accountTierOk } from '../risk/floor.mjs';
 import { CATEGORY_RANK } from '../risk/categories.mjs';
 import { assess as defaultAssess } from '../risk/policy.mjs';
 import { originAllowed, providerFor, wideSettings } from '../settings.mjs';
@@ -1535,10 +1535,11 @@ export class RunManager {
           look: ok,
           windows: b.windowsAvailable === true,
           lookup: !!run.kb,
-          // connections v1 (H3): Connect tools only while this is a desktop and the brain's data
-          // tier may hold account data (the ERP rule); risk/policy refuses a call otherwise too
+          // connections v1 (H3): Connect tools only while this is a desktop and the brain may hold
+          // account data (floor.accountTierOk: paid, local, or the owner's Claude Code plan, owner
+          // 2026-12-27); risk/policy refuses a call otherwise too
           extra: run.mode === 'guide' ? [] : [...(b.toolDecls?.() ?? []),
-            ...(run.mcp?.decls?.({ connect: stillDesktop() && erpTierOk(brainRow(settingsNow())?.dataTier) }) ?? [])],
+            ...(run.mcp?.decls?.({ connect: stillDesktop() && accountTierOk(brainRow(settingsNow()), { audience: this.#audience(run), profile: run.profile }) }) ?? [])],
           commands: hostOk && desk,
           apps: hostOk && desk ? hostApps() : [],
           prefs: prefsOk && desk,

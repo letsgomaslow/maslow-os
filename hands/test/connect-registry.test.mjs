@@ -212,7 +212,8 @@ test('one list: Connect\'s servers first, Hands\' connectors.json merged in once
   assert.equal(connectServerId('gdrive'), 'cx-gdrive');
   assert.equal(connectServerId('x'.repeat(22)), null, 'too long for a Hands id');
   // review 2026-12-27: a launcher that works is not enough; the owner's brain must be able to hold
-  // account data (the default plan brain has no data tier), and the id must fit a Hands id
+  // account data (floor.accountTierOk: not a free brain; the Claude Code plan may since the owner's
+  // 2026-12-27 decision), and the id must fit a Hands id
   const long = parseConnectList({ schemaVersion: 1, servers: [{ id: 'google-calendar-workspace', name: 'Calendar' }, { id: 'gdrive', name: 'Drive' }] });
   assert.equal(long.length, 2, 'Connect lists ids up to 40 characters');
   const plan = mergedConnections({ connect: long, profile: 'desktop', state: { ok: true } });

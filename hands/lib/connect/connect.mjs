@@ -44,7 +44,7 @@ export const CONNECT_LIST_TIMEOUT_MS = 10_000;
 export const CONNECT_LIST_MAX = 64;
 export const NEEDS_LAUNCHER = 'needs maslow-connect servers run launcher';
 /** Why a Connect row cannot be used while the owner's brain may not hold account data (H3). */
-export const NEEDS_TIER = 'needs a paid or local brain (your plan brain cannot read accounts)';
+export const NEEDS_TIER = 'needs your Claude Code plan, a paid or a local brain';
 /** Why a Connect row whose id is longer than Hands' ids allow cannot be added. */
 export const ID_TOO_LONG = 'its id is too long for Hands (21 characters at most)';
 
@@ -188,8 +188,9 @@ export function readConnectList({ execFile = nodeExecFile, fs = nodeFs, path = C
  * connectors.json entries (Canva, Miro) that Connect does not list (the compatibility read),
  * each with what Hands does with it. Kiosk profile: Connect rows are listed but never usable.
  * A Connect row is not usable either while the owner's brain may not hold account data (`tierOk`
- * false: the desktop default, the owner's Claude Code plan, has no data tier; risk/policy refuses
- * every Connect call with ACCOUNT_TIER), or when its id does not fit a Hands id (`cx-<id>`).
+ * false, floor.accountTierOk: a free or unknown-tier API brain, or a Codex plan; the owner's Claude
+ * Code plan may since 2026-12-27; risk/policy refuses every Connect call with ACCOUNT_TIER), or when
+ * its id does not fit a Hands id (`cx-<id>`).
  * @param {{connect:ReturnType<typeof parseConnectList>, catalog?:Record<string, {label:string}>|null,
  *          servers?:object[], profile?:string, state?:{ok:boolean, code?:string, why?:string}, tierOk?:boolean}} o
  */

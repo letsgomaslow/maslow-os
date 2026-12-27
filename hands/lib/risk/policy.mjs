@@ -6,7 +6,7 @@
 
 import { KEY_NAMES, ACTION_KINDS, HOST_KINDS, CATEGORY_LABELS, CATEGORIES } from '../protocol.mjs';
 import { commandRefusal } from '../desktop/commands.mjs';
-import { BLOCK_ALWAYS, TOUCH_ONLY, VOICE_MAX, applyFloor, erpTierOk, openAsks } from './floor.mjs';
+import { BLOCK_ALWAYS, TOUCH_ONLY, VOICE_MAX, applyFloor, erpTierOk, accountTierOk, openAsks } from './floor.mjs';
 import { safeText } from '../log.mjs';
 import { LEVEL_RANK, CATEGORY_RANK } from './categories.mjs';
 import * as generic from './rules-generic.mjs';
@@ -470,7 +470,8 @@ export function mcpCard(category, { label = '', tool = '', args = null, taint = 
 /**
  * An owner-allowlisted MCP call. Connections v1 (critique C1, H3): a Maslow Connect tool runs
  * only on the desktop profile (checked again here, live), only as a read, and only for a brain
- * whose data tier may hold account data (the ERP rule, erpTierOk). On the desktop profile no MCP
+ * that may hold account data (floor.accountTierOk: a paid or local brain, or the owner's Claude Code
+ * plan for the owner audience, owner 2026-12-27). On the desktop profile no MCP
  * card takes Open mode's no-card shortcut (`noOpenSkip`: runs.mjs #confirm); a kiosk is unchanged.
  */
 function mcpAssess(action, r, ctx, mode) {
@@ -479,7 +480,8 @@ function mcpAssess(action, r, ctx, mode) {
   if (r.source === 'connect') {
     if (ctx.profile !== 'desktop' || (ctx.liveProfile !== undefined && ctx.liveProfile !== 'desktop')) return result('block', category, 'desktop_only');
     if (category !== 'dataRead') return result('block', category, 'connect_read_only');
-    if (!erpTierOk(brainTier(settings, ctx))) return result('block', 'dataRead', 'ACCOUNT_TIER');
+    // owner 2026-12-27: the owner's Claude Code plan may hold account data too (floor.accountTierOk)
+    if (!accountTierOk(ctx.brain ?? providerFor(settings, ctx.audience), ctx)) return result('block', 'dataRead', 'ACCOUNT_TIER');
   }
   if (mode === 'guide' && category !== 'dataRead') return result('block', category, 'guide_mode');
   let level = finalLevel(category, RISK_LEVEL(r.level), settings);

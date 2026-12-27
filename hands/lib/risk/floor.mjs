@@ -101,6 +101,24 @@ export function erpTierOk(tier) {
   return ERP_DATA_TIERS.includes(tier);
 }
 
+/** Owner 2026-12-27 (decisions.md): the subscription brains whose plan may hold account data. */
+export const PLAN_ACCOUNT_BRAINS = freeze(['claude-code']);
+
+/**
+ * May this brain receive account data (a Maslow Connect read, connections v1)? Every ERP tier
+ * (`paid`, `local`), and, by the owner's decision of 2026-12-27, the owner's own Claude Code plan,
+ * only for the owner audience on the desktop profile. A brain recorded `free` (Groq's free plan, any
+ * training or retention terms) never is, and neither is `unknown` on any other brain. ERP pages
+ * keep erpTierOk: this does not let the plan brain see the ERP.
+ * @param {{name?:string, dataTier?:string}|null|undefined} brain
+ * @param {{audience?:string, profile?:string}} [ctx]
+ */
+export function accountTierOk(brain, { audience, profile } = {}) {
+  if (erpTierOk(brain?.dataTier)) return true;
+  return PLAN_ACCOUNT_BRAINS.includes(brain?.name) && brain.dataTier !== 'free'
+    && audience === 'owner' && profile === 'desktop';
+}
+
 /**
  * Who may receive a screenshot (WAVE1 §2.4 floor): a `paid` API brain, a `local` brain (wave 3; the
  * image stays on the machine), or a subscription brain for the staff or owner audience; never

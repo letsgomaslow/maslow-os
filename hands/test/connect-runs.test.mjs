@@ -11,6 +11,7 @@ import { RunManager } from '../lib/server/runs.mjs';
 import { createScriptedProvider } from '../lib/providers/scripted.mjs';
 import { presetById } from '../lib/access/presets.mjs';
 import { assess } from '../lib/risk/policy.mjs';
+import { accountTierOk, erpTierOk } from '../lib/risk/floor.mjs';
 import { accountGate, keepAccountGate, accountOnly, ACCOUNT_REASON } from '../lib/connect/taint.mjs';
 import { applyPolicy } from '../lib/policy/evaluate.mjs';
 import { loadPolicies } from '../lib/policy/load.mjs';
@@ -363,6 +364,56 @@ test('a free brain is not offered the Connect tools at all', async () => {
   const names = h.rec.inputs[0].tools.map((x) => x.name);
   assert.ok(!names.includes(READ), 'Connect tools left out');
   assert.ok(names.includes('m_canva_create'), 'other outside tools stay');
+});
+
+// owner 2026-12-27: the owner's Claude Code plan may hold account data, on the desktop owner profile only
+const PLAN = { name: 'claude-code', model: 'claude-sonnet-5-6', effort: 'low' };
+
+test('accountTierOk: paid, local and the owner\'s Claude Code plan on a desktop; never free, unknown, Codex or a kiosk', () => {
+  const owner = { audience: 'owner', profile: 'desktop' };
+  assert.equal(accountTierOk({ name: 'openrouter', dataTier: 'paid' }, owner), true);
+  assert.equal(accountTierOk({ name: 'local', dataTier: 'local' }, owner), true);
+  assert.equal(accountTierOk(PLAN, owner), true, 'the plan brain, as the desktop defaults write it (no tier)');
+  assert.equal(accountTierOk({ ...PLAN, dataTier: 'unknown' }, owner), true, 'as Hub writes it (unknown)');
+  assert.equal(accountTierOk({ ...PLAN, dataTier: 'free' }, owner), false, 'a plan recorded free is not');
+  assert.equal(accountTierOk({ name: 'groq', model: 'qwen/qwen3.8-27b', dataTier: 'free' }, owner), false, 'Groq free cloud AI');
+  assert.equal(accountTierOk({ name: 'openrouter', dataTier: 'unknown' }, owner), false);
+  assert.equal(accountTierOk({ name: 'codex', model: 'gpt-6-luna' }, owner), false, 'only the Claude Code plan was decided');
+  assert.equal(accountTierOk(PLAN, { audience: 'public', profile: 'desktop' }), false, 'public use of a desktop');
+  assert.equal(accountTierOk(PLAN, { audience: 'staff', profile: 'desktop' }), false);
+  assert.equal(accountTierOk(PLAN, { audience: 'owner', profile: 'kiosk' }), false, 'a kiosk never');
+  assert.equal(accountTierOk(PLAN), false);
+  assert.equal(accountTierOk(null, owner), false);
+  // ERP pages keep their own rule: the plan brain still may not see the ERP
+  assert.equal(erpTierOk(PLAN.dataTier), false);
+});
+
+test('risk: the owner\'s Claude Code plan may make a Connect read on a desktop; a free brain and a kiosk still may not', () => {
+  const r = { mcp: true, source: 'connect', category: 'dataRead', level: 'auto', label: 'Drive', tool: 'GOOGLEDRIVE_LIST_FILES' };
+  const base = { settings: { enabled: true, mode: 'do', provider: PLAN }, mode: 'do', profile: 'desktop', liveProfile: 'desktop', audience: 'owner', toolRisk: () => r, brain: PLAN };
+  const a = (over = {}) => assess({ kind: 'tool', name: READ, args: {} }, null, { ...base, ...over });
+  assert.equal(a().level, 'auto');
+  assert.equal(a({ brain: undefined }).level, 'auto', 'settings\' owner brain when the run gives none');
+  assert.equal(a({ brain: { name: 'groq', model: 'qwen/qwen3.8-27b', dataTier: 'free' } }).reason, 'ACCOUNT_TIER');
+  assert.equal(a({ brain: { name: 'codex', model: 'gpt-6-luna', dataTier: 'unknown' } }).reason, 'ACCOUNT_TIER');
+  assert.equal(a({ audience: 'public' }).reason, 'ACCOUNT_TIER', 'a public run on a desktop');
+  assert.equal(a({ profile: 'kiosk', liveProfile: 'kiosk' }).reason, 'desktop_only');
+  assert.equal(a({ liveProfile: 'kiosk' }).reason, 'desktop_only');
+  // the ERP gate is unchanged: an ERP read by the plan brain is still refused
+  assert.equal(assess({ kind: 'erp_read' }, null, base).reason, 'ERP_TIER');
+});
+
+test('the owner\'s Claude Code plan is offered the Connect tools and its read reaches the server', async () => {
+  const h = harness({ s: settings({ provider: PLAN }), calls: [{ name: READ, args: { say: 'Reading' } }, { name: 'done', args: { say: 'ok' } }] });
+  h.m.start(null, typed, { fromHub: true });
+  await ended(h);
+  assert.ok(h.rec.inputs[0].tools.map((x) => x.name).includes(READ), 'Connect tools offered');
+  assert.deepEqual(h.rec.mcpCalls, [READ]);
+  // Groq's free plan as the owner's brain: still none
+  const g = harness({ s: settings({ provider: { name: 'groq', model: 'qwen/qwen3.8-27b', dataTier: 'free' } }), calls: [{ name: 'done', args: { say: 'ok' } }] });
+  g.m.start(null, typed, { fromHub: true });
+  await ended(g);
+  assert.ok(!g.rec.inputs[0].tools.map((x) => x.name).includes(READ), 'a free brain gets no Connect tools');
 });
 
 test('the kiosk flag appearing mid-run refuses the next Connect call and stops every Connect server', async () => {
