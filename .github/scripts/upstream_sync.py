@@ -11,7 +11,7 @@ Subcommands:
   check-actions  fail unless upstream workflows are blocked or disabled here
   mirror         fast-forward origin/quattro to upstream/quattro (never forces)
   classify       print the classification of an upstream range as JSON
-  check-map      report stale paths-map patterns and boot-like upstream paths
+  check-map      report stale map patterns and upstream-classed files that look like boot code
   new-tag        exit 0 when the newest upstream tag is in neither maslow nor main
   sync           create or update the sync branch and PR into maslow, then decide
   evaluate       re-evaluate an open sync pull request (after CI finishes)
@@ -22,13 +22,14 @@ omacom/omarchy beyond `git fetch`. See docs/upstream-sync-automation.md.
 
 import argparse
 import base64
-import fnmatch
 import datetime
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -39,15 +40,22 @@ PROMOTE_MARKER = "<!-- maslow-promotion -->"
 BRANCH_PREFIX = "sync/upstream-"
 SYNC_BASE = "maslow"      # the only branch the bot ever merges into
 PROMOTE_BASE = "main"     # reached only through an owner-reviewed PR from maslow
-# Workflows Maslow wrote. Every other workflow file is upstream's and must be
-# blocked or disabled before the bot moves upstream commits into this repo.
-MASLOW_WORKFLOWS = frozenset({"maslow.yml", "upstream-sync.yml"})
+# GitHub Actions workflows Maslow wrote. Every other workflow file is upstream's;
+# see check-actions.
+MASLOW_WORKFLOWS = frozenset({"maslow.yml"})
 # Path words that suggest boot, login or disk-unlock code. `check-map
 # --boot-report` lists upstream files matching these that the map leaves `upstream`.
 BOOT_HINT = re.compile(
     r"boot|kernel|initr|initcpio|mkinit|limine|splash|greet|sddm|plymouth|(^|/|-)pam([./-]|$)|tpm|luks|crypt"
     r"|secure|snap|(^|/|-)efi([./-]|$)|(^|/|-)esp([./-]|$)|uki|dtb|grub|loader|cmdline|fstab|systemd/system"
     r"|hibernat|resume|recovery|firmware|factory-reset|sudoers|polkit|mkfs|partition", re.I)
+# Strings inside a file that mark boot, disk-unlock, login, privilege or package
+# manager code. `check-map --content-report` lists upstream-classed files that
+# contain any of them, because a name-based map cannot see inside files.
+CONTENT_TERMS = ("cryptsetup", "luks", "mkinitcpio", "limine", "/etc/kernel", "greetd", "pam.d",
+                 "faillock", "sudoers", "/etc/pacman", "mirrorlist", "crypttab", "bootctl",
+                 "efibootmgr", "sbctl")
+CONTENT_RE = re.compile("|".join(re.escape(t) for t in CONTENT_TERMS), re.I)
 LABELS = {
     "upstream-sync": ("1d76db", "Automated upstream Omarchy sync"),
     "risk:low": ("0e8a16", "Upstream sync: upstream-owned paths only"),
@@ -106,6 +114,34 @@ def parse_paths_map(text):
     if not rules:
         raise SyncError("maslow-paths block is empty")
     return rules
+
+
+def parse_map_allow(text):
+    """The optional ```maslow-map-allow block of DOWNSTREAM.md.
+
+    `stale <pattern>`   a paths-map pattern that may match nothing (a guard for
+                        paths upstream does not ship yet); check-map accepts it.
+    `reviewed <glob>`   upstream-classed files a person has read and found to only
+                        mention boot or login words (docs, translations, tests);
+                        the boot and content reports accept them.
+    Returns {"stale": set of patterns, "reviewed": [(glob, regex)]}.
+    """
+    allow = {"stale": set(), "reviewed": []}
+    m = re.search(r"^```maslow-map-allow[ \t]*\n(.*?)^```", text, re.S | re.M)
+    if not m:
+        return allow
+    for n, raw in enumerate(m.group(1).splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2 or parts[0] not in ("stale", "reviewed"):
+            raise SyncError(f"maslow-map-allow line {n} is not '<stale|reviewed> <pattern>': {raw!r}")
+        if parts[0] == "stale":
+            allow["stale"].add(parts[1])
+        else:
+            allow["reviewed"].append((parts[1], glob_to_regex(parts[1])))
+    return allow
 
 
 def classify_path(path, rules, maslow_added=frozenset(), maslow_modified=frozenset()):
@@ -628,9 +664,9 @@ def promotion_markdown(main_ref, maslow_ref, rules):
 
 def ensure_promotion_pr(gh, args, rules, reviewers):
     """Open (or refresh) the owner-reviewed maslow -> main PR. Never merges it."""
-    git("fetch", "--no-tags", args.origin_remote,
-        f"+refs/heads/{SYNC_BASE}:refs/remotes/{args.origin_remote}/{SYNC_BASE}",
-        f"+refs/heads/{PROMOTE_BASE}:refs/remotes/{args.origin_remote}/{PROMOTE_BASE}")
+    git_remote(args.origin_remote, "fetch", "--no-tags", args.origin_remote,
+               f"+refs/heads/{SYNC_BASE}:refs/remotes/{args.origin_remote}/{SYNC_BASE}",
+               f"+refs/heads/{PROMOTE_BASE}:refs/remotes/{args.origin_remote}/{PROMOTE_BASE}")
     if not count(f"{args.main}..{args.maslow}"):
         print("maslow has nothing that main lacks; no promotion PR needed")
         return None
@@ -682,182 +718,212 @@ def finish_analysis(analysis, ai):
 # --------------------------------------------------------------------------
 # Upstream workflow precondition (check-actions)
 # --------------------------------------------------------------------------
+#
+# Maslow's CI runs on CircleCI. GitHub Actions has no runner in the letsgomaslow
+# organisation, but if it ever got one, upstream's workflows (for example
+# visual-evidence.yml, which is only `run:` steps) would run inside this
+# repository the moment the bot pushed them. No Actions allowlist can stop a job
+# that uses no action, so the only sound preconditions are:
+#   1. Actions is disabled for the repository (the recommended state), or
+#   2. every non-Maslow workflow file is registered with GitHub and disabled.
 
-USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*['\"]?([^'\"\s#]+)", re.M)
-
-
-def workflow_jobs(text):
-    """{job id: [uses values]} from a workflow file, without a YAML library.
-
-    Job ids are the keys one indent level below the top-level `jobs:` key.
-    Returns {} when the file cannot be read that way (callers treat that as
-    "not blocked", which is the safe answer).
-    """
-    lines = text.splitlines()
-    try:
-        start = next(i for i, line in enumerate(lines) if re.match(r"^jobs:\s*(#.*)?$", line))
-    except StopIteration:
-        return {}
-    indent, jobs, current = None, {}, None
-    for line in lines[start + 1:]:
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        lead = len(line) - len(line.lstrip(" "))
-        if lead == 0:
-            break
-        if indent is None:
-            indent = lead
-        if lead == indent:
-            m = re.match(r"^\s*([A-Za-z0-9_-]+)\s*:", line)
-            if not m:
-                return {}
-            current = m.group(1)
-            jobs[current] = []
-        m = USES_RE.match(line)
-        if m and current:
-            jobs[current].append(m.group(1))
-    return jobs
-
-
-def action_allowed(action, allow, owner):
-    """Could the repository's Actions policy let `action` run? Errs towards yes."""
-    if not allow.get("enabled", True):
-        return False
-    policy = allow.get("allowed_actions", "all")
-    if policy == "all" or action.startswith("./") or action.startswith("docker://"):
-        return True
-    name = action.split("@", 1)[0].lower()
-    org = name.split("/", 1)[0]
-    if org == owner.lower():
-        return True
-    if policy == "local_only":
-        return False
-    if allow.get("github_owned_allowed") and org in ("actions", "github"):
-        return True
-    if allow.get("verified_allowed"):
-        return True  # cannot tell which creators are verified: assume allowed
-    for pat in allow.get("patterns_allowed") or []:
-        pat = pat.strip().lower()
-        if fnmatch.fnmatchcase(action.lower(), pat) or ("@" not in pat and fnmatch.fnmatchcase(name, pat)):
-            return True
-    return False
-
-
-def workflow_blocked(text, allow, owner):
-    """True when every job of the workflow uses at least one action the policy refuses."""
-    jobs = workflow_jobs(text)
-    return bool(jobs) and all(any(not action_allowed(a, allow, owner) for a in uses) for uses in jobs.values())
-
-
-def actions_precondition(foreign, maslow, states, allow, owner):
+def actions_precondition(foreign, states, permissions):
     """Problems that must be fixed before upstream commits may enter this repository.
 
-    foreign: {path: text} of workflow files that are not Maslow's
-    maslow:  {path: text} of Maslow's own workflow files
-    states:  {path: state} from the Actions workflows API (registered workflows only)
-    allow:   the repository's Actions permissions (and selected-actions settings)
+    foreign:     {path: text} of workflow files that are not Maslow's
+    states:      {path: state} from the Actions workflows API (registered workflows only)
+    permissions: GET /repos/{owner}/{repo}/actions/permissions
+    Returns [] when it is safe.
     """
-    if not allow.get("enabled", True):
+    if permissions.get("enabled") is False:
         return []
     problems = []
     for path in sorted(foreign):
         state = states.get(path, "")
         if state.startswith("disabled"):
             continue
-        if workflow_blocked(foreign[path], allow, owner):
-            continue
-        how = f"registered and {state}" if state else "not registered yet, so it cannot be disabled"
-        problems.append(f"{path}: {how}, and the Actions allowlist does not block all of its jobs")
-    for path in sorted(maslow):
-        for action in sorted(set(USES_RE.findall(maslow[path]))):
-            if not action_allowed(action, allow, owner):
-                problems.append(f"{path}: the Actions allowlist blocks Maslow's own action {action}")
+        how = f"registered and {state}" if state else "not registered with GitHub, so it cannot be disabled"
+        problems.append(f"{path}: {how}")
     return problems
 
 
-def maslow_action_patterns(maslow):
-    return sorted({a for text in maslow.values() for a in USES_RE.findall(text)
-                   if not a.startswith("./") and not a.startswith("docker://")})
+def owner_steps(repo):
+    return f"""
+GitHub Actions is enabled for {repo}, so upstream's workflow files would run here
+with this repository's tokens as soon as the bot pushed them. Maslow's CI runs on
+CircleCI, so the fix is to turn Actions off for the repository:
+
+  Settings -> Actions -> General -> Actions permissions -> "Disable actions" -> Save
+  or: gh api -X PUT repos/{repo}/actions/permissions -F enabled=false
+
+(The alternative, disabling each upstream workflow with
+`gh workflow disable <file> --repo {repo}`, only works for files GitHub has
+already registered, which it never does while this check stops the bot.)
+
+Then re-run this job. See docs/upstream-sync-automation.md ("Upstream workflows")."""
 
 
-def cmd_check_actions(args):
-    gh = GH(args.repo)
-    owner = args.repo.split("/", 1)[0]
-    foreign, maslow = {}, {}
-    for ref in [r for r in args.refs.split(",") if r.strip()]:
+def load_workflows(refs):
+    """{path: text} of non-Maslow workflow files found in any of `refs`."""
+    foreign = {}
+    for ref in [r.strip() for r in refs if r.strip()]:
         if run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], check=False).returncode:
             continue
         for path in git("ls-tree", "--name-only", f"{ref}:.github/workflows", check=False).splitlines():
             full = f".github/workflows/{path}"
-            if not full.endswith((".yml", ".yaml")):
-                continue
-            bucket = maslow if path in MASLOW_WORKFLOWS else foreign
-            bucket.setdefault(full, git("show", f"{ref}:{full}"))
+            if full.endswith((".yml", ".yaml")) and path not in MASLOW_WORKFLOWS:
+                foreign.setdefault(full, git("show", f"{ref}:{full}"))
+    return foreign
+
+
+def check_actions(gh, foreign):
+    """Raise SyncError unless upstream workflows can never run in gh.repo."""
     try:
-        allow = json.loads(gh.api(f"repos/{gh.repo}/actions/permissions") or "{}")
-        if allow.get("allowed_actions") == "selected":
-            allow.update(json.loads(gh.api(f"repos/{gh.repo}/actions/permissions/selected-actions") or "{}"))
-        states = {w["path"]: w.get("state", "")
-                  for w in json.loads(gh.api(f"repos/{gh.repo}/actions/workflows?per_page=100") or "{}").get("workflows", [])}
-    except SyncError as e:
+        permissions = json.loads(gh.api(f"repos/{gh.repo}/actions/permissions") or "{}")
+        states = {}
+        if permissions.get("enabled") is not False:
+            listing = json.loads(gh.api(f"repos/{gh.repo}/actions/workflows?per_page=100") or "{}")
+            states = {w["path"]: w.get("state", "") for w in listing.get("workflows", [])}
+    except (SyncError, json.JSONDecodeError) as e:
         raise SyncError("cannot read the repository's Actions settings; the bot token needs "
                         f"Administration: read and Actions: read on {gh.repo} ({e})")
-    problems = actions_precondition(foreign, maslow, states, allow, owner)
+    if "enabled" not in permissions:
+        raise SyncError(f"unexpected Actions permissions answer for {gh.repo}: {sorted(permissions)}")
+    problems = actions_precondition(foreign, states, permissions)
+    if permissions.get("enabled") is False:
+        print(f"ok: GitHub Actions is disabled for {gh.repo}; no workflow file can run there")
+        return
     if not problems:
-        print(f"ok: {len(foreign)} upstream workflow file(s) are blocked or disabled in {gh.repo}")
-        return 0
-    patterns = ",".join(maslow_action_patterns(maslow))
-    print("Upstream workflows would run inside this repository with its tokens and secrets:")
+        print(f"ok: all {len(foreign)} upstream workflow file(s) are disabled in {gh.repo}")
+        return
+    print("Upstream workflows could run inside this repository with its tokens and secrets:")
     for p in problems:
         print(f"  - {p}")
-    print(f"""
-The bot refuses to move upstream commits into {gh.repo} until the owner does ONE of these:
-
-A. Restrict Actions to Maslow's own actions (works before GitHub has seen the upstream files):
-   Settings -> Actions -> General -> Actions permissions ->
-   "Allow {owner}, and select non-{owner}, actions and reusable workflows",
-   untick "Allow actions created by GitHub" and "Allow actions by Marketplace verified creators",
-   and allow exactly: {patterns}
-   or: gh api -X PUT repos/{gh.repo}/actions/permissions -F enabled=true -f allowed_actions=selected
-       gh api -X PUT repos/{gh.repo}/actions/permissions/selected-actions \\
-         -F github_owned_allowed=false -F verified_allowed=false {' '.join(f'-f patterns_allowed[]={p}' for p in patterns.split(',') if p)}
-
-B. Disable every listed workflow (only possible once GitHub has registered it):
-   gh workflow disable <file> --repo {gh.repo}
-
-Then re-run this job. See docs/upstream-sync-automation.md ("Upstream workflows").""")
+    print(owner_steps(gh.repo))
     raise SyncError(f"{len(problems)} upstream workflow problem(s); see the log for the owner steps")
+
+
+def cmd_check_actions(args):
+    check_actions(GH(args.repo), load_workflows(args.refs.split(",")))
+    return 0
 
 
 # --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
 
-def push_env():
-    """Environment that authenticates one `git push` with MASLOW_PUSH_TOKEN.
+def push_env(remote):
+    """Environment that authenticates one git command against `remote` with MASLOW_PUSH_TOKEN.
 
-    The checkout keeps no credentials (persist-credentials: false), so only the
-    workflow steps that push receive a token, and it never lands in .git/config
-    or on a command line.
+    The CI checkout keeps no credentials, so only the bot's own git commands see
+    a token. It goes in through GIT_CONFIG_* variables, scoped to the remote's
+    own https URL (never to omacom/omarchy), and never lands in .git/config or
+    on a command line.
     """
     token = os.environ.get("MASLOW_PUSH_TOKEN", "")
     if not token:
         return None
+    url = git("remote", "get-url", remote)
+    if not url.startswith("https://github.com/"):
+        raise SyncError(f"refusing to send the bot token to {remote} ({url}): use an https://github.com/ URL")
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     env = dict(os.environ)
     env.update({"GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                "GIT_CONFIG_KEY_0": f"http.{url}.extraheader",
                 "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"})
     return env
 
 
 def git_push(remote, refspec):
-    run(["git", "push", remote, refspec], env=push_env())
+    run(["git", "push", remote, refspec], env=push_env(remote))
+
+
+def git_remote(remote, *args):
+    """fetch or ls-remote against our own remote, authenticated when a token is set."""
+    return run(["git", *args], env=push_env(remote)).stdout.strip()
+
+
+# --------------------------------------------------------------------------
+# Bot token (CI-agnostic: read from the environment the CI system provides)
+# --------------------------------------------------------------------------
+
+SECRET_ENV = ("MASLOW_SYNC_TOKEN", "MASLOW_SYNC_APP_KEY")
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def app_jwt(app_id, key_pem, now=None):
+    """RS256 JWT for a GitHub App, signed by the openssl CLI (stdlib has no RSA)."""
+    now = int(now if now is not None else time.time())
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    claims = _b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)},
+                                separators=(",", ":")).encode())
+    signing_input = f"{header}.{claims}".encode()
+    if "-----BEGIN" not in key_pem:
+        key_pem = base64.b64decode(key_pem).decode()  # CI variables are often base64 to keep one line
+    with tempfile.NamedTemporaryFile("w", suffix=".pem") as f:  # mode 0600, removed on close
+        f.write(key_pem)
+        f.flush()
+        p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", f.name],
+                           input=signing_input, capture_output=True)
+    if p.returncode:
+        raise SyncError("openssl could not sign the GitHub App JWT (is MASLOW_SYNC_APP_KEY a PEM private key?)")
+    return f"{header}.{claims}.{_b64url(p.stdout)}"
+
+
+def github_request(method, path, bearer, body=None):
+    req = urllib.request.Request(
+        f"https://api.github.com/{path}", method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {bearer}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "maslow-upstream-sync"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        raise SyncError(f"GitHub API {method} {path.split('?')[0]}: HTTP {e.code}") from None
+
+
+def mint_app_token(app_id, key_pem, repo, request=github_request):
+    """An installation token for the bot's GitHub App, limited to `repo`."""
+    jwt = app_jwt(app_id, key_pem)
+    installation = request("GET", f"repos/{repo}/installation", jwt)
+    token = request("POST", f"app/installations/{installation['id']}/access_tokens", jwt,
+                    {"repositories": [repo.split("/", 1)[1]]})
+    return token["token"]
+
+
+def adopt_bot_token(repo, env=None, mint=mint_app_token):
+    """Turn the CI's bot credential into GH_TOKEN (gh) and MASLOW_PUSH_TOKEN (git).
+
+    Prefers a GitHub App (MASLOW_SYNC_APP_ID + MASLOW_SYNC_APP_KEY) over the
+    MASLOW_SYNC_TOKEN PAT. An explicit GH_TOKEN wins (local runs). The raw
+    secrets are then removed from this process's environment, so the git and gh
+    commands the script starts never see the App key or the PAT variable.
+    Returns where the token came from, for the log (never the token).
+    """
+    env = os.environ if env is None else env
+    source = "none"
+    if env.get("GH_TOKEN"):
+        source = "GH_TOKEN"
+        env.setdefault("MASLOW_PUSH_TOKEN", env["GH_TOKEN"])
+    elif env.get("MASLOW_SYNC_APP_ID") and env.get("MASLOW_SYNC_APP_KEY"):
+        token = mint(env["MASLOW_SYNC_APP_ID"], env["MASLOW_SYNC_APP_KEY"], repo)
+        env["GH_TOKEN"] = env["MASLOW_PUSH_TOKEN"] = token
+        source = "GitHub App"
+    elif env.get("MASLOW_SYNC_TOKEN"):
+        env["GH_TOKEN"] = env["MASLOW_PUSH_TOKEN"] = env["MASLOW_SYNC_TOKEN"]
+        source = "MASLOW_SYNC_TOKEN"
+    for k in SECRET_ENV:
+        env.pop(k, None)
+    return source
 
 
 def cmd_mirror(args):
     git("fetch", "--no-tags", args.upstream_remote, f"+refs/heads/{args.branch}:refs/remotes/{args.upstream_remote}/{args.branch}")
-    git("fetch", "--no-tags", args.origin_remote, f"+refs/heads/{args.branch}:refs/remotes/{args.origin_remote}/{args.branch}")
+    git_remote(args.origin_remote, "fetch", "--no-tags", args.origin_remote, f"+refs/heads/{args.branch}:refs/remotes/{args.origin_remote}/{args.branch}")
     up = git("rev-parse", f"{args.upstream_remote}/{args.branch}")
     mine = git("rev-parse", f"{args.origin_remote}/{args.branch}")
     if up == mine:
@@ -879,30 +945,79 @@ def cmd_classify(args):
     return 0
 
 
-def boot_like_upstream(files, rules):
+def _reviewed(path, reviewed):
+    return any(rx.match(path) for _, rx in reviewed)
+
+
+def boot_like_upstream(files, rules, reviewed=()):
     """Files that look like boot, login or disk-unlock code but classify as upstream."""
-    return sorted(f for f in files if BOOT_HINT.search(f) and classify_path(f, rules) == "upstream")
+    return sorted(f for f in files if BOOT_HINT.search(f) and classify_path(f, rules) == "upstream"
+                  and not _reviewed(f, reviewed))
+
+
+def content_flagged(hits, rules, reviewed=()):
+    """{path: term} for files whose content matches CONTENT_RE but that classify
+    as upstream and are not allow-listed as reviewed. `hits` is {path: first term}."""
+    return {f: t for f, t in sorted(hits.items())
+            if classify_path(f, rules) == "upstream" and not _reviewed(f, reviewed)}
+
+
+def content_hits(ref):
+    """{path: first matching term} for every text file in `ref` that contains a CONTENT_TERMS string."""
+    pattern = "|".join(re.escape(t) for t in CONTENT_TERMS)
+    p = run(["git", "grep", "-I", "-i", "-o", "-E", "--max-count", "1", "-e", pattern, ref], check=False)
+    if p.returncode not in (0, 1):
+        raise SyncError(f"git grep failed: {p.stderr.strip()}")
+    hits = {}
+    for line in p.stdout.splitlines():
+        # <ref>:<path>:<match>; the ref and the match contain no ':' here, a path may.
+        rest = line[len(ref) + 1:] if line.startswith(ref + ":") else line
+        path, _, term = rest.rpartition(":")
+        if path:
+            hits.setdefault(path, term.lower())
+    return hits
+
+
+def stale_patterns(rules, files, allow_stale=frozenset()):
+    """(problems, notes): patterns that match nothing, minus the allow-listed ones."""
+    problems, notes = [], []
+    for cls, pat, rx in rules:
+        matched = any(rx.match(f) for f in files)
+        if not matched and pat not in allow_stale:
+            problems.append(f"matches nothing: {cls} {pat}")
+        elif matched and pat in allow_stale:
+            notes.append(f"note: allow-listed stale pattern now matches files; drop it from maslow-map-allow: {pat}")
+    for pat in sorted(allow_stale - {pat for _, pat, _ in rules}):
+        notes.append(f"note: maslow-map-allow lists a stale pattern that is not in the map: {pat}")
+    return problems, notes
 
 
 def cmd_check_map(args):
-    """Report stale patterns, `owned` patterns that also match upstream files, and
-    (with --boot-report) boot-like upstream files the map leaves `upstream`."""
-    rules = load_rules(args.paths_map)
+    """Report stale patterns (minus the allow-list), `owned` patterns that also
+    match upstream files, and, with --boot-report and --content-report, upstream
+    files the map leaves `upstream` although their name or content looks like
+    boot, login, privilege or package-manager code."""
+    text = open(args.paths_map, encoding="utf-8").read()
+    rules, allow = parse_paths_map(text), parse_map_allow(text)
     files = set(git("ls-tree", "-r", "--name-only", args.ref).splitlines())
     upstream = set(git("ls-tree", "-r", "--name-only", args.upstream).splitlines()) if args.upstream else set()
-    problems = []
+    problems, notes = stale_patterns(rules, files | upstream, allow["stale"])
     for cls, pat, rx in rules:
-        if not any(rx.match(f) for f in files | upstream):
-            problems.append(f"matches nothing: {cls} {pat}")
         if cls == "owned":
             overlap = sorted(f for f in upstream if rx.match(f))
             if overlap:
-                print(f"note: owned pattern also matches upstream files: {pat} ({', '.join(overlap[:5])}{' ...' if len(overlap) > 5 else ''})")
+                notes.append(f"note: owned pattern also matches upstream files: {pat} ({', '.join(overlap[:5])}{' ...' if len(overlap) > 5 else ''})")
+    tree = upstream or files
     if args.boot_report:
-        for f in boot_like_upstream(upstream or files, rules):
+        for f in boot_like_upstream(tree, rules, allow["reviewed"]):
             problems.append(f"boot-like path classed upstream: {f}")
-    for line in problems:
+    if args.content_report:
+        flagged = content_flagged(content_hits(args.upstream or args.ref), rules, allow["reviewed"])
+        for f, term in flagged.items():
+            problems.append(f"content mentions {term!r} but the file is classed upstream: {f}")
+    for line in notes + problems:
         print(line)
+    print(f"check-map: {len(rules)} patterns, {len(tree)} files in {args.upstream or args.ref}, {len(problems)} problem(s)")
     return 1 if problems and args.strict else 0
 
 
@@ -934,7 +1049,7 @@ def cmd_sync(args):
 
     if existing:
         number, branch, head = existing["number"], existing["headRefName"], existing["headRefOid"]
-        git("fetch", "--no-tags", args.origin_remote, f"+refs/heads/{branch}:refs/remotes/{args.origin_remote}/{branch}")
+        git_remote(args.origin_remote, "fetch", "--no-tags", args.origin_remote, f"+refs/heads/{branch}:refs/remotes/{args.origin_remote}/{branch}")
         target = pick_batch_target(head, args.upstream, args.max_commits)
         increment_conflicts = []
         if count(f"{head}..{target}"):
@@ -988,6 +1103,17 @@ def cmd_sync(args):
     return 0
 
 
+def ci_settled(head, grace_minutes, now=None):
+    """True once the sync branch tip is old enough that CI must have reported.
+
+    evaluate runs on a schedule (CircleCI has no "after that pipeline" trigger),
+    so "no required checks yet" means "wait" for a fresh push and "review" (branch
+    protection is missing its required checks) once the grace period is over.
+    """
+    committed = int(git("log", "-1", "--format=%ct", head))
+    return (int(now if now is not None else time.time()) - committed) >= grace_minutes * 60
+
+
 def cmd_evaluate(args):
     gh = GH(args.repo, args.dry_run)
     rules = load_rules(args.paths_map)
@@ -998,13 +1124,13 @@ def cmd_evaluate(args):
         ensure_promotion_pr(gh, args, rules, reviewers)
         return 0
     branch, head = pr["headRefName"], pr["headRefOid"]
-    git("fetch", "--no-tags", args.origin_remote, f"+refs/heads/{branch}:refs/remotes/{args.origin_remote}/{branch}")
+    git_remote(args.origin_remote, "fetch", "--no-tags", args.origin_remote, f"+refs/heads/{branch}:refs/remotes/{args.origin_remote}/{branch}")
     base, base_note = choose_base(args.main, args.maslow)
     analysis = analyse(base, upstream_target_of(head), rules, args.max_commits, head=head)
     ai = maybe_ai(analysis, args)
     finish_analysis(analysis, ai)
     decision, reasons = act(gh, pr["number"], head, analysis, args, ai, reviewers, base_note,
-                            "https://github.com/omacom/omarchy", ci_finished=True)
+                            "https://github.com/omacom/omarchy", ci_finished=ci_settled(head, args.ci_grace_minutes))
     ensure_promotion_pr(gh, args, rules, reviewers)
     print(json.dumps({"pr": pr["number"], "decision": decision, "reasons": reasons}))
     return 0
@@ -1024,7 +1150,7 @@ def commit_tree(tree, parents, msg):
 
 def commit_merge(tree, base, target, commits):
     msg = (f"Merge upstream Omarchy quattro {target[:12]}\n\n"
-           f"{commits} upstream commits. Prepared by .github/workflows/upstream-sync.yml.\n\n"
+           f"{commits} upstream commits. Prepared by the upstream sync bot (.github/scripts/upstream_sync.py).\n\n"
            f"Upstream-Sync: {target}\n")
     return commit_tree(tree, [base, target], msg)
 
@@ -1032,7 +1158,7 @@ def commit_merge(tree, base, target, commits):
 def unique_branch(args):
     day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
     existing = set()
-    out = git("ls-remote", "--heads", args.origin_remote, f"{BRANCH_PREFIX}{day}*")
+    out = git_remote(args.origin_remote, "ls-remote", "--heads", args.origin_remote, f"{BRANCH_PREFIX}{day}*")
     for line in out.splitlines():
         existing.add(line.split("refs/heads/", 1)[1])
     name, n = f"{BRANCH_PREFIX}{day}", 2
@@ -1052,8 +1178,6 @@ def push_branch(args, sha, branch, gh, pr_number=None):
         print(f"DRY-RUN: git push {args.origin_remote} {sha}:refs/heads/{branch}")
         return
     git_push(args.origin_remote, f"{sha}:refs/heads/{branch}")
-    if args.dispatch_ci:
-        gh("workflow", "run", args.dispatch_ci, "--repo", gh.repo, "--ref", branch, write=True, check=False)
 
 
 def open_pr(gh, branch, analysis, base_note):
@@ -1093,7 +1217,8 @@ def main(argv=None):
         p.add_argument("--reviewers", default=os.environ.get("MASLOW_SYNC_REVIEWERS", ""))
         p.add_argument("--ai-model", default=os.environ.get("MASLOW_SYNC_AI_MODEL") or "claude-opus-5-5")
         p.add_argument("--no-ai", action="store_true")
-        p.add_argument("--dispatch-ci", default=os.environ.get("MASLOW_SYNC_DISPATCH_CI", ""))
+        p.add_argument("--ci-grace-minutes", type=int, default=int(os.environ.get("MASLOW_SYNC_CI_GRACE_MIN") or 120),
+                       help="evaluate: after this long with no required checks reported, ask for review")
 
     p = sub.add_parser("check-actions")
     p.add_argument("--repo", default=repo_default)
@@ -1102,6 +1227,8 @@ def main(argv=None):
     p.set_defaults(fn=cmd_check_actions)
 
     p = sub.add_parser("mirror")
+    p.add_argument("--repo", default=repo_default)
+    p.add_argument("--mode", default=os.environ.get("MASLOW_UPSTREAM_SYNC", "off"))
     p.add_argument("--upstream-remote", default="upstream")
     p.add_argument("--origin-remote", default="origin")
     p.add_argument("--branch", default="quattro")
@@ -1117,7 +1244,9 @@ def main(argv=None):
     p.add_argument("--ref", default="HEAD")
     p.add_argument("--upstream", default="")
     p.add_argument("--boot-report", action="store_true",
-                   help="also list boot-like upstream files the map leaves as upstream")
+                   help="also list upstream-classed files whose name looks like boot or login code")
+    p.add_argument("--content-report", action="store_true",
+                   help="also list upstream-classed files whose content mentions " + ", ".join(CONTENT_TERMS))
     p.add_argument("--strict", action="store_true")
     p.set_defaults(fn=cmd_check_map)
 
@@ -1138,10 +1267,13 @@ def main(argv=None):
     p.set_defaults(fn=cmd_evaluate)
 
     args = ap.parse_args(argv)
-    if getattr(args, "mode", "pr") not in ("pr", "auto"):
+    allowed = ("mirror", "pr", "auto") if args.cmd == "mirror" else ("pr", "auto")
+    if getattr(args, "mode", "pr") not in allowed:
         print(f"mode {args.mode!r}: nothing to do for {args.cmd}")
         return 0
     try:
+        if args.cmd in ("check-actions", "mirror", "sync", "evaluate"):
+            print(f"bot credential: {adopt_bot_token(getattr(args, 'repo', repo_default))}", file=sys.stderr)
         return args.fn(args)
     except SyncError as e:
         print(f"::error::{e}", file=sys.stderr)

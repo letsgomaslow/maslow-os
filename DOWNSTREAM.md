@@ -9,7 +9,7 @@ Maslow OS is a downstream distribution based on Omarchy. This file is the mainta
 - `origin/maslow` is the downstream integration branch.
 - `origin/main` is the public product branch and the repository default.
 - Sync upstream by fast-forwarding `quattro`, merge `quattro` into `maslow`, then merge `maslow` into `main` through a reviewed pull request. Never rebase or force-push `maslow` or `main`.
-- The mirror, sync branches and sync pull requests are automated by `.github/workflows/upstream-sync.yml`; see [docs/upstream-sync-automation.md](docs/upstream-sync-automation.md). The bot only ever merges into `maslow` (`quattro` -> `maslow`), and only conflict-free, CI-green batches that touch no `risky`, `owned` or `shared` path below. `maslow` -> `main` is always a pull request the bot opens for the owner to review and merge; the bot never merges it and never leaves auto-merge on it.
+- The mirror, sync branches and sync pull requests are automated by the `upstream-sync` workflow in `.circleci/config.yml` (CircleCI scheduled triggers on `main`); see [docs/upstream-sync-automation.md](docs/upstream-sync-automation.md). The bot only ever merges into `maslow` (`quattro` -> `maslow`), and only conflict-free, CI-green batches that touch no `risky`, `owned` or `shared` path below. `maslow` -> `main` is always a pull request the bot opens for the owner to review and merge; the bot never merges it and never leaves auto-merge on it.
 - Nothing is ever pushed, proposed or submitted to `omacom/omarchy` (see `AGENTS.md`).
 - The one-off catch-up from the September 1 fork point is planned in [`docs/upstream-catchup-plan.md`](docs/upstream-catchup-plan.md).
 
@@ -42,7 +42,7 @@ Only curated user-visible product identity is changed. Documentation should desc
 13. MacBookPro10,1 support: nouveau AC/battery pstate switch, udev rule, touchpad detection and the trackpad bar panel.
 14. Maslow migrations `1788337736` through `1792530174` (theme artwork, login branding, Limine labels, pstate rule, fstrim timer, trackpad widget).
 15. Maslow development records: `docs/maslow-*`, `docs/handoffs/`, `docs/programs/`, hardware setup notes and the `voice-development` task guide.
-16. Upstream sync automation: `.github/workflows/upstream-sync.yml`, `.github/scripts/`, this paths map, and `.github/CODEOWNERS` pointing at the Maslow owner.
+16. Upstream sync automation: `.circleci/config.yml` (CI and the scheduled sync tasks), `.github/scripts/`, this paths map, and `.github/CODEOWNERS` pointing at the Maslow owner.
 
 ## Release policy
 
@@ -50,7 +50,7 @@ The ARM64 UTM image is development-only and must not be redistributed without pr
 
 ## Upstream paths map
 
-This is the **only** paths map. The upstream sync automation (`.github/workflows/upstream-sync.yml`, documented in [docs/upstream-sync-automation.md](docs/upstream-sync-automation.md)) and the one-off catch-up ([docs/upstream-catchup-plan.md](docs/upstream-catchup-plan.md)) both read the fenced `maslow-paths` block below to classify every file an upstream batch touches. Keep it current when Maslow takes ownership of a new area, in the same pull request.
+This is the **only** paths map. The upstream sync automation (`.circleci/config.yml` and `.github/scripts/upstream_sync.py`, documented in [docs/upstream-sync-automation.md](docs/upstream-sync-automation.md)) and the one-off catch-up ([docs/upstream-catchup-plan.md](docs/upstream-catchup-plan.md)) both read the fenced `maslow-paths` block below to classify every file an upstream batch touches. Keep it current when Maslow takes ownership of a new area, in the same pull request.
 
 Syntax: each line is `<class> <pattern>`, and `#` starts a comment. Patterns are repository-relative; `*` matches inside one path segment, `**` matches any number of segments, and a leading `**/` also matches zero directories. A pattern like `**/*kernel*` matches only the **last** segment, so every keyword below is listed twice: `**/*kw*` for file names and `**/*kw*/**` for anything under a directory whose name contains it.
 
@@ -61,7 +61,7 @@ Classes, highest precedence first (the first class that matches wins, so a path 
 - `shared`: upstream files Maslow has deliberately changed (branding, menus, curated defaults, docs). Take upstream's change and keep the Maslow hunk; a person checks the Maslow change survived. Never auto-merged. Upstream files Maslow has modified or deleted since the last sync are also treated as `shared` automatically.
 - everything else is `upstream`: Maslow carries it unchanged. A batch that touches only `upstream` files, merges without conflicts and passes CI is the only kind the bot may merge, and only into `maslow`.
 
-How the owned and shared lists were built: `git diff --name-status 7eca64e26 origin/main` (the September 1 fork point against `main` at `f33617952`), cross-checked against the patch inventory, `AGENTS.md` and `docs/maslow-development.md`. The risky list was checked against the whole `upstream/quattro` tree with `check-map --upstream upstream/quattro --boot-report`, which prints any boot-looking path still classed `upstream`. Re-run both after each sync.
+How the owned and shared lists were built: `git diff --name-status 7eca64e26 origin/main` (the September 1 fork point against `main` at `f33617952`), cross-checked against the patch inventory, `AGENTS.md` and `docs/maslow-development.md`. The risky list was checked against the whole `upstream/quattro` tree (at `f0e89dbf1`) with `check-map --upstream upstream/quattro --boot-report --content-report --strict`, which fails on any `upstream`-classed file whose name or content looks like boot, login, privilege or package-manager code. CI runs the same command on every push. Re-run both after each sync.
 
 ```maslow-paths
 # ---------------------------------------------------------------- risky
@@ -152,12 +152,37 @@ risky   etc/sysctl.d/**
 risky   etc/systemd/system/**
 risky   etc/systemd/system.conf.d/**
 risky   etc/systemd/logind.conf.d/**
-# Installer steps that touch login, boot and hardware boot paths
+# Installer steps that touch login, boot and hardware boot paths. Every
+# hardware installer is risky: many write /etc/mkinitcpio.conf.d, /etc/kernel
+# or limine drop-ins (nvidia.sh, n1x.sh, surface, samsung, apple/fix-t2.sh).
 risky   install/login/**
 risky   install/post-install/**
-risky   install/hardware/qualcomm/**
-risky   install/hardware/**/*firmware*
+risky   install/hardware/**
 risky   install/config/snapper.sh
+risky   install/config/increase-lockout-limit.sh
+risky   install/helpers/image-target.sh
+risky   install/provisioning/omarchy-provision-hardware.service
+# Disk encryption, login manager, PAM, faillock and sudoers
+risky   bin/omarchy-drive-*
+risky   bin/omarchy-system-login*
+risky   bin/omarchy-apply-lock
+risky   bin/omarchy-sudo-*
+risky   etc/tmpfiles.d/*sudo*
+risky   shell/plugins/lock/**
+# Commands that install passwordless sudoers drop-ins or rebuild system config
+risky   bin/omarchy-dev-*
+risky   bin/omarchy-dns
+risky   bin/omarchy-locale-generate
+risky   bin/omarchy-locale-session
+risky   bin/omarchy-install-chromium-claude
+risky   bin/omarchy-theme-set-browser-policy
+risky   bin/omarchy-lifecycle-dispatch
+risky   bin/omarchy-reinstall-configs
+risky   default/settings-runtime-profile
+# Platform detection that picks initramfs hooks, a boot-entry mode, hibernate units
+risky   bin/omarchy-hw-platform
+risky   bin/omarchy-system-tiny
+risky   bin/omarchy-system-sleep-*
 # Boot, provisioning and security commands
 risky   bin/omarchy-boot-*
 risky   bin/omarchy-provision-next-boot
@@ -170,10 +195,18 @@ risky   bin/omarchy-security-*
 risky   bin/omarchy-setup-security-*
 risky   bin/omarchy-hw-tpm2
 risky   bin/omarchy-system-factory-reset
+risky   bin/omarchy-provision-hardware
+risky   bin/omarchy-apply-gpu-memory
+risky   bin/omarchy-apply-hardware
 # Updater, package channel and package lists
 risky   bin/omarchy-update*
 risky   bin/omarchy-refresh-pacman
 risky   bin/omarchy-channel-set
+risky   bin/omarchy-channel-current
+risky   bin/omarchy-version-channel
+risky   bin/omarchy-version-pkgs
+risky   bin/omarchy-upgrade-to-quattro
+risky   shell/plugins/services/system-update/**
 risky   bin/omarchy-pkg-*
 risky   bin/omarchy-reinstall-pkgs
 risky   **/*.packages
@@ -181,8 +214,9 @@ risky   install/omarchy-base.packages
 risky   install/omarchy-other.packages
 # Migrations run once on every installed machine at update time
 risky   migrations/**
-# CI and repository policy: upstream workflows would run inside letsgomaslow
+# CI and repository policy: upstream CI config would run inside letsgomaslow
 risky   .github/**
+risky   .circleci/**
 
 # ---------------------------------------------------------------- owned
 # Product identity and repository front matter
@@ -234,7 +268,7 @@ owned   install/user/maslow-*
 owned   install/user/first-run/**
 owned   shell/plugins/maslow-*/**
 owned   default/agents/skills/maslow-os/**
-# Updater (also risky above, which wins) and the runtime hold
+# Updater (also risky above, which wins: never auto-merged either way) and the runtime hold
 owned   bin/omarchy-update
 owned   bin/omarchy-update-runtime-guard
 owned   default/libalpm/hooks/01-maslow-runtime-hold.hook
@@ -243,7 +277,7 @@ owned   bin/omarchy-hw-macbookpro10-1*
 owned   bin/omarchy-trackpad-*
 owned   bin/omarchy-debug-performance
 owned   default/udev/macbookpro10-1*
-owned   install/hardware/apple/fix-macbookpro10-1-pstate.sh
+owned   install/hardware/apple/fix-macbookpro10-1-pstate.sh   # also risky via install/hardware/**, which wins
 owned   default/hypr/toggles/reduced-motion.lua
 owned   default/hypr/trackpad-settings.lua
 owned   shell/plugins/panels/trackpad/**
@@ -372,4 +406,47 @@ shared  test/shell.d/update-disk-space-test.sh
 shared  test/shell.d/user-theme-test.sh
 shared  test/shell.d/voice-test.sh
 shared  test/shell.d/windows-vm-test.sh
+```
+
+`check-map` (run in CI with `--upstream upstream/quattro --boot-report --content-report --strict`) fails on three things: a map pattern that matches nothing, an `upstream`-classed file whose **name** looks like boot or login code, and an `upstream`-classed file whose **content** mentions `cryptsetup`, `luks`, `mkinitcpio`, `limine`, `/etc/kernel`, `greetd`, `pam.d`, `faillock`, `sudoers`, `/etc/pacman`, `mirrorlist`, `crypttab`, `bootctl`, `efibootmgr` or `sbctl`. When it flags a file, the fix is almost always a new `risky` line above. The block below is the reviewed exception list; keep it short and give each line a reason.
+
+- `stale <pattern>`: a map pattern allowed to match nothing. These are deliberate guards for paths upstream does not ship yet (a directory named after a keyword, `etc/kernel/**`), so a future upstream file there is risky from its first commit.
+- `reviewed <glob>`: upstream files a person has read that only **mention** those words: translations, the user manual, docs, agent skill notes, tests (run only in CI, never on a machine), icons and review-bot config. They stay `upstream`.
+
+```maslow-map-allow
+# Guards for directories and paths upstream may add later
+stale     **/*initramfs*/**
+stale     **/*kernel*/**
+stale     **/*cmdline*/**
+stale     **/*dtb*/**
+stale     **/*uki*/**
+stale     **/*greeter*/**
+stale     **/*secure-boot*/**
+stale     **/*sbctl*
+stale     **/*luks*/**
+stale     **/*crypt*/**
+stale     **/*snapshot*/**
+stale     **/*libalpm*
+stale     **/*factory-reset*/**
+stale     etc/kernel/**
+# Exists only on the upstream-plan branch
+stale     docs/upstream-catchup-plan.md
+# Words in prose, translations and names only
+reviewed  manual/**
+reviewed  docs/**
+reviewed  default/i18n/**
+reviewed  agents/skills/*.md
+reviewed  default/agents/skills/omarchy/*.md
+reviewed  icons/**
+reviewed  .greptile/**
+# Tests run in CI only, never on an installed machine
+reviewed  test/**
+# A comment that points at the initramfs keyboard list; Hyprland input only
+reviewed  default/hypr/input.lua
+# A list of launcher entries to hide (limine-snapper-restore is a name)
+reviewed  default/omarchy/launcher.hides
+# Mentions an existing sudoers drop-in in a comment; installs nothing itself
+reviewed  bin/omarchy-agent-account-add
+# Resumes an AI agent session, not hibernation
+reviewed  bin/omarchy-agent-resume
 ```
