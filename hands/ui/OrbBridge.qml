@@ -24,6 +24,8 @@ QtObject {
   property var hands: null
   /** The overlay's silence watchdog has fired (the engine went quiet mid-run). */
   property bool silent: false
+  /** Hands Live: status.speech.live from Service.qml, '' when the engine has none here. */
+  property string liveState: ""
 
   // ---------------------------------------------------------------- read
   readonly property int api: P.ORB_BRIDGE_API
@@ -71,6 +73,19 @@ QtObject {
   }
   function resume() { return runOp(P.resume(ui.run)) }
   function stop() { return runOp(P.stop(ui.run, false)) }
+
+  /**
+   * Hands Live (WIRING.md 6): pause, resume or end the session; only where it exists. The orb never
+   * starts one (voice-wire review #2): a paid realtime session opens only from the Hands mic's tap.
+   */
+  function live(action) {
+    if (!connected) return { ok: false, code: "NOT_CONNECTED" }
+    if (liveState === "") return { ok: false, code: "NO_LIVE" }
+    if (action === "start") return { ok: false, code: "ORB_NO_START" }
+    var req = P.live(action)
+    if (!req) return { ok: false, code: "BAD_ACTION" }
+    return go(req)
+  }
 
   /** Only a question card on show with that id, and only one of its options. Never a confirm. */
   function answerQuestion(cardId, optionId) {

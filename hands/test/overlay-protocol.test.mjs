@@ -813,6 +813,15 @@ test('hold-to-talk: listen requests, the speech block, the desktop-only gate, th
   assert.deepEqual(plain(P.micPlace({ x: 16, y: 592, w: 508 }, 80, 540, 960)), { x: 16, y: 684 });
   assert.deepEqual(plain(P.micPlace({ x: 1480, y: 900, w: 420 }, 44, 1920, 1080)), { x: 1480, y: 956 });
   assert.deepEqual(plain(P.micPlace({ x: 16, y: 1000, w: 508 }, 80, 540, 960)), { x: 16, y: 880 }, 'kept on the screen');
+  // voice-wire review #7: the live confirmation card never covers the bar (and its Stop)
+  const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  for (const [bar, barH, sw, sh] of [[{ x: 1480, y: 900, w: 420 }, 44, 1920, 1080], [{ x: 16, y: 592, w: 508 }, 80, 540, 960],
+    [{ x: 1480, y: 300, w: 420 }, 140, 1920, 1080], [{ x: 16, y: 40, w: 508 }, 200, 540, 960]]) {
+    const mic = P.micPlace(bar, barH, sw, sh);
+    const card = P.confirmPlace(mic, bar, barH, 420, 120, sw, sh);
+    assert.equal(overlaps({ ...card, w: 420, h: 120 }, { x: bar.x, y: bar.y, w: bar.w, h: barH }), false, JSON.stringify(bar));
+    assert.ok(card.x >= 16 && card.x + 420 <= sw - 16 + 1 && card.y >= 16 && card.y + 120 <= sh - 16, JSON.stringify(card));
+  }
 
   // the line
   const sp = (o) => P.normalizeSpeech({ enabled: true, ...o });
@@ -828,6 +837,76 @@ test('hold-to-talk: listen requests, the speech block, the desktop-only gate, th
     const w = P.speechErrorWords(code);
     assert.ok(w.length > 0 && !/corner|maintenance|kiosk/i.test(w), `desktop words for ${code}`);
   }
+});
+
+test('Hands Live: the live request, taps by state, double tap ends or stops, hold only while off, the line and the confirmation card', () => {
+  assert.deepEqual(plain(P.live('start')), { v: 1, op: 'live', action: 'start' });
+  for (const a of ['pause', 'resume', 'end']) assert.equal(P.live(a).action, a);
+  assert.equal(P.live('stop'), null);
+  assert.equal(P.live(undefined), null);
+
+  // status.speech.live only where the engine has it; absent = hold-to-talk as before
+  assert.equal(P.liveState(P.normalizeSpeech({ enabled: true, state: 'idle' })), '');
+  assert.equal(P.normalizeSpeech({ enabled: true }).live, undefined);
+  assert.equal(P.normalizeSpeech({ enabled: true, live: 'live' }).live, 'live');
+  assert.equal(P.normalizeSpeech({ enabled: true, live: 'dancing' }).live, 'off');
+  assert.equal(P.liveState(P.normalizeSpeech({ enabled: true, live: 'paused' })), 'paused');
+
+  assert.equal(P.liveTapAction('off'), 'start');
+  assert.equal(P.liveTapAction('fallback'), 'start');
+  assert.equal(P.liveTapAction('live'), 'pause');
+  assert.equal(P.liveTapAction('rotating'), 'pause');
+  assert.equal(P.liveTapAction('paused'), 'resume');
+  assert.equal(P.liveTapAction('connecting'), '');
+  assert.equal(P.liveTapAction(''), '');
+
+  const running = { phase: 'working', run: 'r-0123abcd' };
+  for (const st of ['live', 'paused', 'rotating', 'connecting']) assert.deepEqual(plain(P.liveDoubleTap(st, running)), { v: 1, op: 'live', action: 'end' }, st);
+  assert.equal(P.liveDoubleTap('off', running).op, 'stop', 'session off, a task running: stop the task');
+  assert.equal(P.liveDoubleTap('off', running).run, 'r-0123abcd');
+  assert.equal(P.liveDoubleTap('off', { phase: 'idle', run: null }), null);
+
+  assert.equal(P.holdTalks(''), true);
+  assert.equal(P.holdTalks('off'), true);
+  assert.equal(P.holdTalks('fallback'), true);
+  // voice-wire review #3: a hold while the session talks is push-to-talk into it (turn "push" needs it)
+  for (const st of ['live', 'rotating']) assert.equal(P.holdTalks(st), true, st);
+  for (const st of ['paused', 'connecting']) assert.equal(P.holdTalks(st), false, st);
+
+  const sp = (o) => P.normalizeSpeech({ enabled: true, state: 'idle', ...o });
+  assert.match(P.micLineLive(sp({ live: 'live' }), false, '', false), /Tap to pause/);
+  assert.match(P.micLineLive(sp({ live: 'paused' }), false, '', false), /Paused/);
+  assert.match(P.micLineLive(sp({ live: 'connecting' }), false, '', false), /Connecting/);
+  assert.match(P.micLineLive(sp({ live: 'fallback', error: 'live_unavailable' }), false, '', true), /not available/);
+  assert.equal(P.micLineLive(sp({ live: 'off' }), true, '', false), 'Listening…', 'off: hold-to-talk words');
+  assert.equal(P.micLineLive(sp({}), false, '', false), P.micLine(sp({}), false, '', false));
+  assert.match(P.micLineLive(sp({ live: 'off' }), false, 'NOT_ALLOWED', false), /off on this computer/);
+
+  // the confirmation card: plain text, gone at expires_at
+  const pc = sp({ live: 'live', pending_confirm: { summary: 'Start a new task: "<b>pay</b> $5"', expires_at: 10_000 } });
+  assert.deepEqual(plain(P.confirmCard(pc, 4_000)), { summary: 'Start a new task: "<b>pay</b> $5"', secondsLeft: 6 });
+  assert.equal(P.confirmCard(pc, 10_000), null);
+  assert.equal(P.confirmCard(sp({ live: 'live' }), 1), null);
+  assert.equal(P.normalizeSpeech({ pending_confirm: { summary: 'x' } }).pending_confirm, undefined, 'no expiry: no card');
+  assert.equal(P.normalizeSpeech({ pending_confirm: { summary: 'y'.repeat(500), expires_at: 1 } }).pending_confirm.summary.length, 240);
+});
+
+test('Hands Live QML: the mic takes taps only in live mode, the card is plain text with no buttons and stays out of the mask', () => {
+  const mic = readFileSync(join(PLUGIN, 'MicButton.qml'), 'utf8');
+  assert.match(mic, /signal tapped\(\)/);
+  assert.match(mic, /signal doubleTapped\(\)/);
+  assert.match(mic, /if \(!mic\.liveMode\) \{ talking = true; mic\.started\(\) \}/, 'without live mode a press starts at once, as before');
+  const svc = readFileSync(join(PLUGIN, 'Service.qml'), 'utf8');
+  const card = svc.slice(svc.indexOf('id: confirmPlate'), svc.indexOf('id: confirmPlate') + 2000);
+  assert.ok(card.length > 100);
+  assert.doesNotMatch(card, /MouseArea|TapHandler|HandsButton|onClicked/);
+  const texts = (card.match(/\bText \{/g) ?? []).length;
+  assert.ok(texts >= 2);
+  assert.equal((card.match(/textFormat: Text\.PlainText/g) ?? []).length, texts, 'every Text in the card is PlainText');
+  const mask = svc.slice(svc.indexOf('mask: Region'), svc.indexOf('// Bottom to top'));
+  assert.doesNotMatch(mask, /confirmPlate/);
+  assert.match(svc, /onTapped: root\.micTap\(\)/);
+  assert.match(svc, /onDoubleTapped: root\.micDoubleTap\(\)/);
 });
 
 // maslow-os hands/ui: one overlay source, two plugin ids. Packaged it is `maslow.hands`

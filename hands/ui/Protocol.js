@@ -60,6 +60,13 @@ var MIC_GAP = 12              // below the bar's bottom edge
 var MIC_SLOP = 16             // a finger may wander this far off the button before the hold cancels
 var MIC_LINE_HOLD_MS = 8000   // "Heard: …" and an error stay this long after they change
 var MIC_HOLD_CAP_MS = 61000   // the engine caps a recording at speech.maxSeconds (at most 60 s)
+// Hands Live (kiosk/hands/lib/speech/live.mjs, WIRING.md 6): the realtime voice session
+var LIVE_ACTIONS = ["start", "pause", "resume", "end"]
+var LIVE_STATES = ["off", "connecting", "live", "paused", "rotating", "fallback"]
+var LIVE_ON_STATES = ["connecting", "live", "paused", "rotating"]
+var LIVE_DOUBLE_TAP_MS = 320  // a second tap this soon after the first is a double tap
+var LIVE_HOLD_MS = 420        // with Hands Live available, a press this long is a hold (push-to-talk)
+var CONFIRM_SUMMARY_MAX = 240 // status.speech.pending_confirm.summary (lib/protocol.mjs PENDING_CONFIRM_MAX)
 
 // Panel geometry (logical px). See ReservedRects.qml for where these come from.
 var MAINTENANCE = { x: 0, y: 26, w: 56, h: 56 }
@@ -263,14 +270,104 @@ function listen(action) {
   return LISTEN_ACTIONS.indexOf(action) >= 0 ? { v: V, op: "listen", action: action } : null
 }
 
-/** The engine's speech block (status.speech, or `ui.speech`) as the overlay uses it, or null. */
+/**
+ * The engine's speech block (status.speech, or `ui.speech`) as the overlay uses it, or null.
+ * Hands Live adds `live` (only while it is available on this computer: absent = hold-to-talk only)
+ * and `pending_confirm` {summary, expires_at} (plain text, a spoken yes would do it).
+ */
 function normalizeSpeech(s) {
   if (!isObj(s)) return null
   var heard = typeof s.heard === "string" ? str(s.heard, HEARD_MAX_CHARS).trim() : ""
-  return { enabled: s.enabled === true,
-           state: SPEECH_STATES.indexOf(s.state) >= 0 ? s.state : "idle",
-           heard: heard.length ? heard : null,
-           error: typeof s.error === "string" && SPEECH_ERROR_RE.test(s.error) ? s.error : null }
+  var out = { enabled: s.enabled === true,
+              state: SPEECH_STATES.indexOf(s.state) >= 0 ? s.state : "idle",
+              heard: heard.length ? heard : null,
+              error: typeof s.error === "string" && SPEECH_ERROR_RE.test(s.error) ? s.error : null }
+  if (s.live !== undefined) out.live = LIVE_STATES.indexOf(s.live) >= 0 ? s.live : "off"
+  var pc = s.pending_confirm
+  if (isObj(pc) && typeof pc.summary === "string" && num(pc.expires_at)) {
+    var sum = str(pc.summary, CONFIRM_SUMMARY_MAX).trim()
+    if (sum.length) out.pending_confirm = { summary: sum, expires_at: pc.expires_at }
+  }
+  return out
+}
+
+// ------------------------------------------------------------- Hands Live (WIRING.md 6)
+//
+// With Hands Live available (status.speech.live present), the mic and the orb take taps: a tap
+// starts the session, pauses it or resumes it; a double tap ends it, or stops the running task
+// (the engine decides: with a task running it stops the task and stays live). A hold is
+// push-to-talk only while the session is off. The overlay never says a run is working because the
+// voice said so: the bar follows `ui` (the engine's run) as before.
+
+/** A live request, or null for anything but start, pause, resume or end. */
+function live(action) {
+  return LIVE_ACTIONS.indexOf(action) >= 0 ? { v: V, op: "live", action: action } : null
+}
+
+/** status.speech.live, or '' when the engine has no Hands Live here (then: hold-to-talk only). */
+function liveState(speech) {
+  return isObj(speech) && LIVE_STATES.indexOf(speech.live) >= 0 ? speech.live : ""
+}
+
+/** The session holds the mic (connecting, live, paused or rotating). */
+function liveOn(state) { return LIVE_ON_STATES.indexOf(state) >= 0 }
+
+/** What one tap asks for: start when off, pause when live, resume when paused ('' = nothing). */
+function liveTapAction(state) {
+  if (state === "off" || state === "fallback") return "start"
+  if (state === "live" || state === "rotating") return "pause"
+  if (state === "paused") return "resume"
+  return ""
+}
+
+/**
+ * What a double tap sends: `live end` while the session is on (the engine stops a running task
+ * and stays live, or ends the session), else a stop of the running task, else null.
+ */
+function liveDoubleTap(state, ui) {
+  if (liveOn(state)) return live("end")
+  if (isObj(ui) && runOn(ui)) return stop(ui.run, false)
+  return null
+}
+
+/**
+ * A hold is push-to-talk while Hands Live is off, fell back or is not here (plain push-to-talk),
+ * and while the session is talking (live, rotating): then `listen` feeds the session (engine
+ * live.push), which is how `speech.live.turn: "push"` gets audio (voice-wire review #3). Paused or
+ * still connecting, a long press does nothing.
+ */
+function holdTalks(state) { return state === "" || state === "off" || state === "fallback" || state === "live" || state === "rotating" }
+
+/** The line beside the mic for the live session ('' = none). */
+function liveLine(speech) {
+  var st = liveState(speech)
+  if (st === "connecting") return "Connecting…"
+  if (st === "live") return "Listening. Tap to pause, double tap to stop"
+  if (st === "rotating") return "Listening…"
+  if (st === "paused") return "Paused. Tap to talk"
+  if (st === "fallback") return isObj(speech) && speech.error === "live_unavailable"
+    ? "Live voice is not available. Hold to talk" : ""
+  return ""
+}
+
+/** The mic's line: the live session's while it is on (or fell back), else hold-to-talk's. */
+function micLineLive(speech, held, localError, fresh) {
+  var st = liveState(speech)
+  if (localError && st !== "") return speechErrorWords(localError)
+  if (liveOn(st) || (st === "fallback" && fresh)) return liveLine(speech)
+  return micLine(speech, held, localError, fresh)
+}
+
+/**
+ * The confirmation card (review 4 #2): {summary, secondsLeft} while a spoken start or change waits
+ * for the user's yes, null once it expired (`nowMs` on the engine's clock) or when there is none.
+ * The summary may hold page text: show it as plain text only, never as markup or a link.
+ */
+function confirmCard(speech, nowMs) {
+  if (!isObj(speech) || !isObj(speech.pending_confirm)) return null
+  var pc = speech.pending_confirm
+  if (!num(nowMs) || !num(pc.expires_at) || pc.expires_at <= nowMs) return null
+  return { summary: pc.summary, secondsLeft: Math.max(0, Math.ceil((pc.expires_at - nowMs) / 1000)) }
 }
 
 /**
@@ -316,6 +413,22 @@ function micPlace(barRect, barH, w, h) {
            y: Math.round(clamp(y, 16, Math.max(16, h - 16 - MIC_SIZE))) }
 }
 
+/**
+ * Where Hands Live's confirmation card goes (voice-wire review #7): never over the bar and its
+ * Stop. Below the mic when it fits, else above the bar, else above the mic as before. `mic` is
+ * micPlace's {x, y}; the card is cardW x cardH; 16 px from every screen edge.
+ */
+function confirmPlace(mic, barRect, barH, cardW, cardH, w, h) {
+  var mx = isObj(mic) && num(mic.x) ? mic.x : 16
+  var my = isObj(mic) && num(mic.y) ? mic.y : 16
+  var x = Math.round(clamp(mx, 16, Math.max(16, w - cardW - 16)))
+  var below = my + MIC_SIZE + 12
+  if (below + cardH <= h - 16) return { x: x, y: below }
+  var barY = isObj(barRect) && num(barRect.y) ? barRect.y : my
+  if (barY - 12 - cardH >= 16) return { x: x, y: barY - 12 - cardH }
+  return { x: x, y: Math.max(16, my - cardH - 12) }
+}
+
 /** Short words for a speech error code. Desktop words only: nothing about kiosk corners or menus. */
 function speechErrorWords(code) {
   var c = typeof code === "string" ? code.toLowerCase() : ""
@@ -323,6 +436,8 @@ function speechErrorWords(code) {
   if (c === "no_mic") return "No microphone found"
   if (c === "stt_failed") return "Could not make out the words. Try again"
   if (c === "too_short") return "Hold the mic while you talk"
+  if (c === "live_unavailable") return "Live voice is not available. Hold to talk"
+  if (c === "not_allowed") return "Live voice is off on this computer"
   return "Could not listen. Try again"
 }
 

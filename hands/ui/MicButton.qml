@@ -7,6 +7,14 @@ import "Protocol.js" as P
 // P.MIC_SLOP px off it (or lose the touch): `cancelled`, at once and once. Service.qml turns
 // these into {op:"listen"} on the overlay's own engine connection; nothing here sends or types.
 //
+// Hands Live (kiosk/hands/lib/speech/WIRING.md 6): with `liveMode` on (the engine has Hands Live
+// here), a short press is a tap: one tap `tapped` (start, pause or resume the session, Service.qml
+// decides), two within P.LIVE_DOUBLE_TAP_MS `doubleTapped` (end it, or stop the task). A press held
+// P.LIVE_HOLD_MS is never a tap: it is push-to-talk as above while `holdTalks` (Protocol.holdTalks:
+// the session off, or talking), else nothing. A press during the first tap's wait is the second
+// tap, or a hold that drops the first (voice-wire review #8). With `liveMode` off everything is
+// exactly as before: press starts at once.
+//
 // This item is the 64 x 64 round button and nothing else takes input: the "Listening…" /
 // "Heard: …" line beside it is drawn outside the item and is never in the input mask. It looks
 // like the bar's step line: the navy plate, the rule border, white 15 px DemiBold words.
@@ -21,24 +29,33 @@ Item {
   /** The line's widest size (it ends before the screen edge). */
   property real lineMaxWidth: 360
 
-  /** The finger is on the button and has not slid off. */
-  readonly property bool holding: area.live
+  /** Hands Live is available: short presses are taps (see above). */
+  property bool liveMode: false
+  /** With liveMode: a long press is push-to-talk (Protocol.holdTalks). */
+  property bool holdTalks: true
+  /** The live session holds the mic (Service.qml): the button keeps its lit look. */
+  property bool liveOn: false
+
+  /** The finger is on the button, has not slid off, and push-to-talk began. */
+  readonly property bool holding: area.live && area.talking
 
   signal started()
   signal stopped()
   signal cancelled()
+  signal tapped()
+  signal doubleTapped()
 
   /** The engine refused the hold (Service.qml): drop the held look now, send nothing more.
    *  The finger may still be down; its release then does nothing. */
-  function release() { area.live = false }
+  function release() { holdWait.stop(); area.live = false; area.talking = false }
 
   width: P.MIC_SIZE
   height: P.MIC_SIZE
 
   Accessible.role: Accessible.Button
-  Accessible.name: "Hold to talk to Hands"
+  Accessible.name: liveMode ? "Tap to talk with Hands, double tap to stop" : "Hold to talk to Hands"
 
-  readonly property bool lit: holding || listening
+  readonly property bool lit: holding || listening || liveOn
   readonly property string font: tk ? tk.font : "Manrope"
 
   Rectangle {
@@ -73,22 +90,77 @@ Item {
     anchors.fill: parent
     // true from the press until the release, a slide off or a lost touch
     property bool live: false
-    // Touch is synthesized to mouse; start on press, the same frame.
-    onPressed: function(m) { m.accepted = true; live = true; mic.started() }
+    // push-to-talk began (at once without liveMode; after P.LIVE_HOLD_MS with it)
+    property bool talking: false
+    // liveMode: this press lasted P.LIVE_HOLD_MS (never a tap), and it came during a tap's wait
+    property bool heldLong: false
+    property bool second: false
+    // a press ended without a hold: `tapped` or `doubleTapped` (liveMode only)
+    function endPress(inside) {
+      var wasTalking = talking
+      var wasLong = heldLong
+      var wasSecond = second
+      live = false
+      talking = false
+      heldLong = false
+      second = false
+      if (wasTalking) { if (inside) mic.stopped(); else mic.cancelled(); return }
+      if (!mic.liveMode || !inside || wasLong) return
+      if (wasSecond) mic.doubleTapped()
+      else tapWait.restart()
+    }
+    function lose() {
+      holdWait.stop()
+      if (!live) return
+      var wasTalking = talking
+      live = false
+      talking = false
+      heldLong = false
+      second = false
+      if (wasTalking) mic.cancelled()
+    }
+    // Touch is synthesized to mouse; without liveMode start on press, the same frame.
+    onPressed: function(m) {
+      m.accepted = true
+      live = true
+      talking = false
+      heldLong = false
+      // the first tap's wait ends here: this press is its second tap, or a hold
+      second = mic.liveMode && tapWait.running
+      tapWait.stop()
+      if (!mic.liveMode) { talking = true; mic.started() }
+      else holdWait.restart()
+    }
     onPositionChanged: function(m) {
-      if (live && !P.micInside(m.x, m.y, width, height, P.MIC_SLOP)) { live = false; mic.cancelled() }
+      if (live && !P.micInside(m.x, m.y, width, height, P.MIC_SLOP)) lose()
     }
     onReleased: function(m) {
+      holdWait.stop()
       if (!live) return
-      live = false
-      if (P.micInside(m.x, m.y, width, height, P.MIC_SLOP)) mic.stopped()
-      else mic.cancelled()
+      endPress(P.micInside(m.x, m.y, width, height, P.MIC_SLOP))
     }
-    onCanceled: if (live) { live = false; mic.cancelled() }
+    onCanceled: lose()
     // Hidden or disabled mid-hold: that is a cancel too.
-    onEnabledChanged: if (!enabled && live) { live = false; mic.cancelled() }
+    onEnabledChanged: if (!enabled) { lose(); tapWait.stop() }
   }
-  onVisibleChanged: if (!visible && area.live) { area.live = false; mic.cancelled() }
+  // A press held this long is not a tap; while `holdTalks` it is push-to-talk.
+  Timer {
+    id: holdWait
+    interval: P.LIVE_HOLD_MS
+    onTriggered: {
+      if (!area.live || !mic.liveMode) return
+      area.heldLong = true
+      area.second = false
+      if (mic.holdTalks) { area.talking = true; mic.started() }
+    }
+  }
+  // One tap waits this long for a second one.
+  Timer {
+    id: tapWait
+    interval: P.LIVE_DOUBLE_TAP_MS
+    onTriggered: mic.tapped()
+  }
+  onVisibleChanged: if (!visible) { area.lose(); tapWait.stop() }
 
   // The line: beside the button, never in the input mask.
   Rectangle {

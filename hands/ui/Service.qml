@@ -43,6 +43,14 @@ import "Protocol.js" as P
 // be absent and status.speech.enabled is on. Then the window also maps while Hands is idle, with
 // only the 64 px mic in the mask; the reserved rects are still subtracted last. On a kiosk the mic
 // never shows, status.json is not read and everything below is exactly as before.
+//
+// Hands Live (kiosk/hands/lib/speech/WIRING.md 6): when status.speech.live is there (the engine
+// has the realtime voice on this computer), a tap on the mic sends {op:"live"} start, pause or
+// resume, a double tap `end` (or stops the task while the session is off), and a hold is
+// push-to-talk only while the session is off. While status.speech.pending_confirm is set, a plain
+// text card shows what a spoken yes would do ("Say yes or no"); it has no buttons and takes no
+// input, and goes at its expires_at. The bar, its Stop and "working" follow the run (`ui`), never
+// the voice.
 Item {
   id: root
 
@@ -82,6 +90,7 @@ Item {
     onPressed: function(x, y, monitor) { root.onPress(x, y, monitor) }
     onReplied: function(r) {
       if (r.id === root.listenReqId) { root.listenReplied(r); return }
+      if (r.id === root.liveReqId) { root.liveReplied(r); return }
       if (!r.ok) root.cardLocked = false
       root.pauseReplied(r)
       orbBridge.takeReply(r)
@@ -93,6 +102,7 @@ Item {
     id: orbBridge
     hands: link
     silent: root.silent
+    liveState: root.liveState
     onSent: function(req) {
       if (req.op === "pause") { root.pauseSentAt = Date.now(); root.pauseReqId = req.id; pointers.freezeAll() }
       else if (req.op === "stop") root.stoppingRun = req.run
@@ -376,8 +386,44 @@ Item {
     onTriggered: root.micEnd("stop")
   }
 
+  // --- Hands Live (WIRING.md 6) ------------------------------------------------------
+  /** status.speech.live, '' when the engine has no Hands Live here (hold-to-talk only). */
+  readonly property string liveState: P.liveState(speech)
+  readonly property bool liveMode: liveState !== ""
+  property int liveReqId: -1
+  function liveSend(action) {
+    var req = P.live(action)
+    if (!req || !link.send(req)) return
+    liveReqId = req.id
+    micError = ""
+  }
+  function micTap() {
+    var a = P.liveTapAction(liveState)
+    if (a) liveSend(a)
+  }
+  function micDoubleTap() {
+    var req = P.liveDoubleTap(liveState, ui)
+    if (!req || !link.send(req)) return
+    if (req.op === "live") { liveReqId = req.id; micError = "" }
+    else if (req.op === "stop") stoppingRun = req.run
+  }
+  function liveReplied(r) {
+    liveReqId = -1
+    if (r.ok) return
+    micError = r.error && r.error.code ? r.error.code : "refused"
+    micLineTimer.restart()
+  }
+  // the card's clock: engine ms (the same wall clock), ticking only while a confirmation waits
+  property real nowMs: Date.now()
+  Timer {
+    interval: 1000; repeat: true; triggeredOnStart: true
+    running: root.micShown && !!root.speech && !!root.speech.pending_confirm
+    onTriggered: root.nowMs = Date.now()
+  }
+  readonly property var confirmCard: root.micShown ? P.confirmCard(root.speech, root.nowMs) : null
+
   // "Heard: …" and an error show for a while after they change, then the line goes.
-  readonly property string speechKey: speech ? speech.state + "|" + (speech.heard || "") + "|" + (speech.error || "") : ""
+  readonly property string speechKey: speech ? speech.state + "|" + (speech.heard || "") + "|" + (speech.error || "") + "|" + (speech.live || "") : ""
   property bool micLineFresh: false
   // Newer word from the engine replaces a refusal we showed.
   onSpeechKeyChanged: { micError = ""; micLineFresh = speechKey.length > 0; micLineTimer.restart() }
@@ -489,7 +535,8 @@ Item {
       return JSON.stringify({ connected: link.connected, fixture: link.fixture, error: link.lastError,
                               phase: root.ui.phase, mode: root.ui.mode, shown: root.shown, silent: root.silent,
                               workspace: root.workspace, catcher: root.catcherOn, keyboard: root.kbShown,
-                              reducedMotion: tokens.reducedMotion, mic: root.micShown,
+                              reducedMotion: tokens.reducedMotion, mic: root.micShown, live: root.liveState,
+                              confirmCard: root.confirmCard !== null,
                               screens: pointers.screens, pointer: pointers.activeScreen })
     }
   }
@@ -613,11 +660,59 @@ Item {
       visible: root.micShown
       enabled: root.micShown
       listening: root.listening
-      line: root.micShown ? P.micLine(root.speech, micButton.holding || root.listening, root.micError, root.micLineFresh) : ""
+      liveMode: root.liveMode
+      holdTalks: P.holdTalks(root.liveState)
+      liveOn: root.liveState === "live" || root.liveState === "rotating"
+      line: root.micShown ? P.micLineLive(root.speech, micButton.holding || root.listening, root.micError, root.micLineFresh) : ""
       lineMaxWidth: Math.min(420, root.sw - x - width - 8 - 16)
       onStarted: root.micStart()
       onStopped: root.micEnd("stop")
       onCancelled: root.micEnd("cancel")
+      onTapped: root.micTap()
+      onDoubleTapped: root.micDoubleTap()
+    }
+
+    // Hands Live's confirmation (review 4 #2): what a spoken yes would do, as plain text. No
+    // buttons and not in the input mask: the yes is the person's speech, nothing here can give it.
+    Rectangle {
+      id: confirmPlate
+      objectName: "liveConfirmCard"
+      visible: root.confirmCard !== null
+      // never over the bar and its Stop (voice-wire review #7)
+      readonly property var place: P.confirmPlace(micButton.place, root.barRect, bar.height, width, height, root.sw, root.sh)
+      x: place.x
+      y: place.y
+      width: Math.min(420, root.sw - 32)
+      height: confirmCol.implicitHeight + 28
+      radius: 14
+      color: tokens.navy
+      border.width: 1.5
+      border.color: tokens.rule
+      Column {
+        id: confirmCol
+        x: 14; y: 14
+        width: confirmPlate.width - 28
+        spacing: 6
+        Text {
+          objectName: "liveConfirmSummary"
+          width: parent.width
+          textFormat: Text.PlainText
+          wrapMode: Text.Wrap
+          maximumLineCount: 6
+          elide: Text.ElideRight
+          text: root.confirmCard ? root.confirmCard.summary : ""
+          color: tokens.white
+          font.family: tokens.font; font.pixelSize: 15; font.weight: Font.DemiBold
+        }
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: "Say yes or no"
+          color: tokens.white
+          opacity: 0.8
+          font.family: tokens.font; font.pixelSize: 13
+        }
+      }
     }
   }
 }
