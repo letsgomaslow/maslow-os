@@ -1,8 +1,11 @@
 // Knowledge base: node:sqlite FTS5 index and lookup (WAVE1-FULL-PRODUCT.md §5.1, Lane D).
 //
 // Sources (each with a kind): the device's own copies in
-// `${XDG_DATA_HOME:-~/.local/share}/maslow-hands/kb/{odoo,procedures,policies}/`
-// and our own files in `kiosk/hands/knowledge/{procedures,policies}/`.
+// `${XDG_DATA_HOME:-~/.local/share}/maslow-hands/kb/{odoo,procedures,policies,notes,references}/`
+// and our own files in `kiosk/hands/knowledge/{procedures,policies}/`. 2026-12-26 (owner): the
+// general kinds note and reference (what hands-kb add-url / add-file keep), and the owner's extra
+// folders (settings knowledge.extraDirs, an Obsidian vault) indexed as notes: each resolved to its
+// real path once, dot folders (.obsidian, .trash) skipped as everywhere.
 // Index: `${stateDir}/kb.sqlite`, one FTS5 table
 //   chunks(title, section, body, kind UNINDEXED, path UNINDEXED)
 // with the porter stemmer over unicode61 (so "invoices" finds "invoice").
@@ -17,15 +20,18 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import * as nodeFs from 'node:fs';
-import { join, dirname, basename, extname, relative } from 'node:path';
+import { join, dirname, basename, extname, relative, isAbsolute, sep } from 'node:path';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { stateDir, handsRoot } from '../paths.mjs';
 import { safeText } from '../log.mjs';
 import { chunkFile, KB_EXTS, CHUNK_MAX } from './chunk.mjs';
 
-export const KB_KINDS = Object.freeze(['odoo', 'procedure', 'policy']);
+export const KB_KINDS = Object.freeze(['odoo', 'procedure', 'policy', 'note', 'reference']);
 /** Folder names under the source roots, by kind. */
-export const KB_DIR_NAMES = Object.freeze({ odoo: 'odoo', procedure: 'procedures', policy: 'policies' });
+export const KB_DIR_NAMES = Object.freeze({ odoo: 'odoo', procedure: 'procedures', policy: 'policies', note: 'notes', reference: 'references' });
+/** At most this many extra folders (settings knowledge.extraDirs). */
+export const MAX_EXTRA_DIRS = 8;
 export const KB_ID_RE = /^kb:([1-9][0-9]{0,11})$/;
 export const SNIPPET_MAX = 400;
 export const DEFAULT_LIMIT = 5;
@@ -44,20 +50,97 @@ const STOP = new Set(('a an the and or of to in on for is are be it this that th
 
 /** `${stateDir}/kb.sqlite` (0600). */
 export const kbPath = (env = process.env) => join(stateDir(env), 'kb.sqlite');
+/** `${XDG_DATA_HOME:-~/.local/share}/maslow-hands/kb`: the device's own knowledge folders. */
+export const kbDataDir = (env = process.env) => join(env.XDG_DATA_HOME || join(env.HOME || homedir(), '.local', 'share'), 'maslow-hands', 'kb');
 
 /**
  * The default source folders, device copies first, then the repo's own.
  * @returns {{dir:string, kind:string}[]}
  */
 export function defaultKbDirs(env = process.env) {
-  const data = env.XDG_DATA_HOME || join(env.HOME || homedir(), '.local', 'share');
-  const dev = join(data, 'maslow-hands', 'kb');
+  const dev = kbDataDir(env);
   const repo = join(handsRoot(), 'knowledge');
   return [
     ...KB_KINDS.map((kind) => ({ dir: join(dev, KB_DIR_NAMES[kind]), kind })),
     { dir: join(repo, 'procedures'), kind: 'procedure' },
     { dir: join(repo, 'policies'), kind: 'policy' },
   ];
+}
+
+/** Folders an extra folder may never be, or lie inside: keys, sign-ins, keyrings (and home or / itself). */
+const SECRET_DIRS = ['.ssh', '.gnupg', '.local/share/keyrings', '.config/maslow-release-signing', '.codex', '.claude', '.password-store', '.pki'];
+
+/**
+ * The owner's extra folders (settings knowledge.extraDirs) as index sources of kind note: absolute,
+ * resolved to the real path once (a vault reached through a symlink works), existing folders only,
+ * never home, `/` or a folder that is or lies inside a secret one. At most MAX_EXTRA_DIRS.
+ * @param {object} settings
+ * @returns {{dir:string, kind:'note', label:string}[]}
+ */
+export function extraKbDirs(settings, { env = process.env, fs = nodeFs } = {}) {
+  const list = Array.isArray(settings?.knowledge?.extraDirs) ? settings.knowledge.extraDirs : [];
+  const home = env.HOME || homedir();
+  let homeReal = home;
+  try {
+    homeReal = fs.realpathSync(home);
+  } catch { /* as given */ }
+  const out = [];
+  const seen = new Set();
+  for (const d of list.slice(0, MAX_EXTRA_DIRS)) {
+    if (typeof d !== 'string' || !isAbsolute(d) || /[\u0000-\u001f\u007f]/.test(d)) continue;
+    let real;
+    try {
+      real = fs.realpathSync(d);
+      if (!fs.statSync(real).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (real === '/' || real === home || real === homeReal || seen.has(real)) continue;
+    const secret = [home, homeReal].some((h) => SECRET_DIRS.some((x) => real === join(h, x) || real.startsWith(join(h, x) + sep)));
+    if (secret) continue;
+    seen.add(real);
+    out.push({ dir: real, kind: 'note', label: `extra/${basename(real) || 'folder'}` });
+  }
+  return out;
+}
+
+/** Every source folder for this device: defaultKbDirs, then the owner's extra folders. */
+export function kbDirsFor({ env = process.env, settings = null, fs = nodeFs } = {}) {
+  return [...defaultKbDirs(env), ...extraKbDirs(settings, { env, fs })];
+}
+
+/** Index paths a background build is running for (ensureKbIndex). */
+const building = new Set();
+
+/**
+ * Build the index once, in the background, when it is missing (2026-12-26: so lookup is there on
+ * a desktop without a manual `hands-kb index`). A child `nice -n 19 node bin/hands-kb index`, so
+ * the engine's event loop never waits on it; at most one at a time. Returns whether one started.
+ * @param {{env?:object, path?:string, spawn?:Function, fs?:typeof nodeFs, node?:string, log?:object}} [o]
+ */
+export function ensureKbIndex({ env = process.env, path = kbPath(env), spawn = nodeSpawn, fs = nodeFs, node = process.execPath, log = null } = {}) {
+  if (fs.existsSync(path) || building.has(path)) return false;
+  building.add(path);
+  try {
+    const child = spawn('nice', ['-n', '19', node, join(handsRoot(), 'bin', 'hands-kb'), 'index', '--db', path], {
+      env, stdio: 'ignore', detached: false,
+    });
+    const done = () => building.delete(path);
+    child.on?.('exit', (code) => {
+      done();
+      if (code !== 0) log?.info?.('knowledge index build failed', { code });
+    });
+    child.on?.('error', (e) => {
+      done();
+      log?.info?.('knowledge index build failed', { error: e });
+    });
+    child.unref?.();
+    return true;
+  } catch (e) {
+    building.delete(path);
+    log?.info?.('knowledge index build failed', { error: e });
+    return false;
+  }
 }
 
 /**
@@ -175,7 +258,8 @@ export async function indexKb({ dirs = defaultKbDirs(), path = kbPath(), fs = no
   const found = [];
   let skipped = 0;
   let missingDirs = 0;
-  for (const { dir, kind } of dirs) {
+  for (const { dir, kind, label } of dirs) {
+    const top = typeof label === 'string' && label ? label : KB_DIR_NAMES[kind];
     let st;
     try {
       st = fs.statSync(dir);
@@ -216,7 +300,7 @@ export async function indexKb({ dirs = defaultKbDirs(), path = kbPath(), fs = no
           skipped++;
           continue;
         }
-        found.push({ p, ext, kind, rel: `${KB_DIR_NAMES[kind]}/${relative(dir, p)}` });
+        found.push({ p, ext, kind, rel: `${top}/${relative(dir, p)}` });
       }
     };
     walk(dir, 0);

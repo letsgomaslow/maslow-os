@@ -3,6 +3,8 @@
 // Chunks follow headings and hold at most `max` characters of body text. Wave 1
 // reads Markdown (.md, .markdown), reStructuredText (.rst, the Odoo docs) and
 // plain text (.txt). PDF is not supported. Pure: no file or database access.
+// 2026-12-26: Obsidian `[[wikilinks]]` read as their text (`[[Note|alias]]` → alias,
+// `[[Note#Part]]` → "Note Part"; an embedded image `![[x.png]]` is dropped).
 //
 // A chunk is `{title, section, body}`:
 // - title: the document title (front matter `title:`, else the first top
@@ -35,7 +37,7 @@ export function chunkFile(text, { ext = '.md', max = CHUNK_MAX, name = '' } = {}
     const fm = /^---\n([\s\S]*?)\n---\n/.exec(src);
     if (fm) {
       const t = /^title:\s*(.+)$/m.exec(fm[1]);
-      if (t) fmTitle = t[1].trim().replace(/^["']|["']$/g, '');
+      if (t) fmTitle = fmValue(t[1]);
       src = src.slice(fm[0].length);
     }
   }
@@ -110,7 +112,7 @@ function splitMarkdown(src) {
     if (!fence) {
       const h = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(l);
       if (h) {
-        out.push({ level: h[1].length, heading: h[2], lines: [] });
+        out.push({ level: h[1].length, heading: stripWikilinks(h[2]), lines: [] });
         continue;
       }
       // Setext: "Title\n=====" / "Title\n-----" (only after a non-empty, non-list line)
@@ -128,10 +130,37 @@ function splitMarkdown(src) {
   return out;
 }
 
+/** A front matter value: a JSON-quoted string (hands-kb writes those), else the text without outer quotes. */
+function fmValue(v) {
+  const t = v.trim();
+  if (t.startsWith('"')) {
+    try {
+      const j = JSON.parse(t);
+      if (typeof j === 'string') return j;
+    } catch { /* plain YAML quoting */ }
+  }
+  return t.replace(/^["']|["']$/g, '');
+}
+
+const WIKI_IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|pdf|mp4|webm|mp3)$/i;
+
+/** Obsidian links as plain words: `[[target|alias]]` → alias, `[[target#part]]` → "target part". */
+export function stripWikilinks(s) {
+  return String(s)
+    .replace(/!\[\[([^\]\n]*)\]\]/g, (m, t) => (WIKI_IMAGE.test(t.split('|')[0].trim()) ? '' : wikiText(t)))
+    .replace(/\[\[([^\]\n]*)\]\]/g, (m, t) => wikiText(t));
+}
+
+function wikiText(t) {
+  const bar = t.indexOf('|');
+  if (bar >= 0 && t.slice(bar + 1).trim()) return t.slice(bar + 1).trim();
+  return t.slice(0, bar >= 0 ? bar : undefined).replace(/#\^?/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 function mdText(lines) {
   return lines
     .filter((l) => !/^\s{0,3}(`{3,}|~{3,})/.test(l))
-    .map((l) => l
+    .map((l) => stripWikilinks(l)
       .replace(/<!--[\s\S]*?-->/g, '')
       .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
       .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')

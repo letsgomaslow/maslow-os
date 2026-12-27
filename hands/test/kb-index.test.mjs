@@ -136,8 +136,13 @@ test('defaultKbDirs and kbPath follow the environment', () => {
     { dir: '/h/.local/share/maslow-hands/kb/procedures', kind: 'procedure' },
     { dir: '/h/.local/share/maslow-hands/kb/policies', kind: 'policy' },
   ]);
-  assert.match(d[3].dir, /hands\/knowledge\/procedures$/);
-  assert.match(d[4].dir, /hands\/knowledge\/policies$/);
+  // 2026-12-26: the general kinds, then the repo's own folders
+  assert.deepEqual(d.slice(3, 5), [
+    { dir: '/h/.local/share/maslow-hands/kb/notes', kind: 'note' },
+    { dir: '/h/.local/share/maslow-hands/kb/references', kind: 'reference' },
+  ]);
+  assert.match(d[5].dir, /hands\/knowledge\/procedures$/);
+  assert.match(d[6].dir, /hands\/knowledge\/policies$/);
   assert.equal(defaultKbDirs({ HOME: '/h', XDG_DATA_HOME: '/d' })[0].dir, '/d/maslow-hands/kb/odoo');
 });
 

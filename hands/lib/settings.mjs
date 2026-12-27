@@ -93,7 +93,8 @@ export function wideSettings(s) {
       pageTextTokens: Number.isInteger(p.pageTextTokens) ? p.pageTextTokens
         : PAGE_TEXT_DEFAULTS[s?.profile === 'desktop' ? 'desktop' : 'kiosk'],
     },
-    knowledge: { enabled: s?.knowledge?.enabled !== false },
+    // 2026-12-26: extra folders (an Obsidian vault) indexed as notes; knowledge/kb extraKbDirs checks them again
+    knowledge: { enabled: s?.knowledge?.enabled !== false, extraDirs: Array.isArray(s?.knowledge?.extraDirs) ? s.knowledge.extraDirs : [] },
     mcpServers: Array.isArray(s?.mcpServers) ? s.mcpServers : [],
     // wave 2 (WAVE2 §1.2, §2.2, §3.3)
     presets: isObj(s?.presets) ? s.presets : defaultsPresets(PROFILES.includes(s?.profile) ? s.profile : 'kiosk'),
@@ -232,10 +233,26 @@ function checkWide(obj, errs) {
   if (obj.knowledge !== undefined) {
     if (!isObj(obj.knowledge)) errs.push('knowledge: not an object');
     else for (const [k, v] of Object.entries(obj.knowledge)) {
-      if (k !== 'enabled') errs.push(`knowledge.${k}: unknown key`);
+      if (k === 'extraDirs') errs.push(...extraDirsProblems(v));
+      else if (k !== 'enabled') errs.push(`knowledge.${k}: unknown key`);
       else if (typeof v !== 'boolean') errs.push('knowledge.enabled: not a boolean');
     }
   }
+}
+
+/** At most this many knowledge.extraDirs (Hub's KB_MAX_DIRS), each an absolute path of at most 300 characters. */
+export const MAX_KB_EXTRA_DIRS = 8;
+
+/** knowledge.extraDirs (2026-12-26): absolute folders, no control characters, no repeats. */
+export function extraDirsProblems(v) {
+  if (!Array.isArray(v)) return ['knowledge.extraDirs: not a list'];
+  const errs = [];
+  if (v.length > MAX_KB_EXTRA_DIRS) errs.push(`knowledge.extraDirs: at most ${MAX_KB_EXTRA_DIRS} folders`);
+  v.forEach((d, i) => {
+    if (typeof d !== 'string' || !/^\/[^\u0000-\u001f\u007f]{1,299}$/.test(d)) errs.push(`knowledge.extraDirs[${i}]: not an absolute folder path`);
+  });
+  if (new Set(v).size !== v.length) errs.push('knowledge.extraDirs: a folder is listed twice');
+  return errs;
 }
 
 /** The allowed site a kiosk or laptop kit starts with: the mock ERP they ship. */
