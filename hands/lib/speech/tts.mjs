@@ -17,6 +17,7 @@ import { PROVIDER_GUARD, OPENROUTER_HOST, validModelId } from '../providers/open
 import { ProviderError, toProviderError } from '../providers/errors.mjs';
 import { safeText } from '../log.mjs';
 import { audioEnv } from './record.mjs';
+import { toWords } from './numwords.mjs';
 
 export const TTS_URL = `https://${OPENROUTER_HOST}/api/v1/audio/speech`;
 export const TTS_TIMEOUT_MS = 20_000;
@@ -91,7 +92,9 @@ export function parseWav(buf) {
 export async function synthesize({ text, model, voice = null, key, fetch: fetchFn = globalThis.fetch, signal, timeoutMs = TTS_TIMEOUT_MS }) {
   if (!validModelId(model)) throw new ProviderError('bad_model');
   if (typeof key !== 'string' || !key) throw new ProviderError('no_key');
-  const body = { model, input: text, response_format: 'wav', provider: { ...PROVIDER_GUARD } };
+  // Hands Live WIRING.md 5: numbers are spoken as words ("$1,078.97" -> "one thousand seventy-eight dollars and
+  // ninety-seven cents"), so the TTS voice never rounds or misreads a figure; captions keep the digits
+  const body = { model, input: toWords(text) || text, response_format: 'wav', provider: { ...PROVIDER_GUARD } };
   if (voice) body.voice = voice;
   const timeout = AbortSignal.timeout(timeoutMs);
   let res;
@@ -178,5 +181,5 @@ export function playWav({ wav, spawn = nodeSpawn, env = process.env, timers = { 
  * @returns {{done:Promise<boolean>, stop():void}}
  */
 export function espeak({ text, spawn = nodeSpawn, env = process.env, timers = { setTimeout, clearTimeout } }) {
-  return runPlayer(spawn, ESPEAK_BIN, ['--stdin'], `${text}\n`, { env, timers });
+  return runPlayer(spawn, ESPEAK_BIN, ['--stdin'], `${toWords(text) || text}\n`, { env, timers });
 }
