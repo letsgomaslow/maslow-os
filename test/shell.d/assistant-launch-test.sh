@@ -1,6 +1,7 @@
 #!/bin/bash
 # Super + H opens Maslow Hands (Hub's Hands page) when maslow-hands is
-# installed, and Voice otherwise; Hub accepts the hands page.
+# installed and the installed Hub supports Hands (hands status answers), and
+# Voice otherwise; Hub accepts the hands page.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/base-test.sh"
 
@@ -21,6 +22,11 @@ cat > "$work/bin/omarchy-cmd-present" <<'MOCK'
 #!/bin/bash
 for cmd in "$@"; do [[ " $ASSISTANT_TEST_CMDS " == *" $cmd "* ]] || exit 1; done
 MOCK
+cat > "$work/bin/maslow-hubctl" <<'MOCK'
+#!/bin/bash
+[[ $* == "--json hands status" && ${ASSISTANT_TEST_NOHANDS:-} != 1 ]] && { echo '{"ok":true}'; exit 0; }
+echo '{"ok":false}'; exit 2
+MOCK
 chmod +x "$work/bin/"*
 export PATH="$work/bin:$PATH" ASSISTANT_TEST_CALLS="$work/calls"
 
@@ -33,6 +39,10 @@ run_assistant() {
 [[ $(run_assistant "maslow-hands maslow-hub" "maslow-hubctl") == "omarchy-launch-hub hands" ]] ||
   fail "assistant opens Hub's Hands page when maslow-hands and Hub are installed"
 pass "assistant opens Hub's Hands page when maslow-hands and Hub are installed"
+
+[[ $(ASSISTANT_TEST_NOHANDS=1 run_assistant "maslow-hands maslow-hub" "maslow-hubctl") == "omarchy-launch-voice start" ]] ||
+  fail "assistant opens Voice when the installed Hub has no Hands support"
+pass "assistant falls back to Voice when Hub cannot show Hands"
 
 [[ $(run_assistant "maslow-hub" "maslow-hubctl") == "omarchy-launch-voice start" ]] ||
   fail "assistant opens Voice without maslow-hands"
@@ -58,5 +68,5 @@ utilities="$ROOT/default/hypr/bindings/utilities.lua"
 grep -Fq '"SUPER + H", "Maslow assistant", "omarchy-launch-assistant")' "$utilities" ||
   fail "Super + H runs omarchy-launch-assistant"
 grep -Fq '"SUPER + SHIFT + H", "Toggle extended Voice", "omarchy-launch-voice extended")' "$utilities" ||
-  fail "Super + Shift + H still reaches Voice"
-pass "Super + H opens the assistant and Super + Shift + H keeps Voice"
+  fail "Super + Shift + H is extended Voice"
+pass "Super + H opens the assistant and Super + Shift + H is extended Voice"

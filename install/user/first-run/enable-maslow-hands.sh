@@ -7,11 +7,17 @@
 # needs, and the engine started). Hub owns those steps (maslow-hubctl hands
 # setup|on), so the desktop defaults live in one place.
 #
-# Also run by a migration for existing installs, so it only acts once per
-# user: a machine whose Hands settings already exist was set up through Hub
-# (or turned off there) and is left as it is. Kiosks and machines with the
-# laptop test kit are refused by Hub's setup (DESKTOP_ONLY, KIT_PRESENT).
-# Voice stays installed; Hub hides it by default (features.voice off).
+# Only a Hub that supports Hands is asked: `maslow-hubctl --json hands status`
+# must succeed. An older Hub without the hands command is not a failure (no
+# "Finish setup" notice); Super + H then stays on Voice.
+#
+# Also run by a migration for existing installs. A user whose Hands is already
+# enabled (settings.json, the enabled flag, and Hub reporting it enabled) is
+# left as is. Settings without the flag mean an earlier `on` did not finish,
+# so only `on` is retried; no settings means setup and then on. Kiosks and
+# machines with the laptop test kit are refused by Hub's setup (DESKTOP_ONLY,
+# KIT_PRESENT). Voice stays installed; Hub hides it by default (features.voice
+# off).
 
 set -euo pipefail
 
@@ -19,9 +25,17 @@ if omarchy-pkg-missing maslow-hands || omarchy-cmd-missing maslow-hubctl; then
   exit 0
 fi
 
+if ! status=$(maslow-hubctl --json hands status 2>/dev/null); then
+  echo "The installed Maslow Hub does not support Hands yet; leaving Voice as the assistant."
+  exit 0
+fi
+
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/maslow-hands"
-if [[ -e $state_dir/settings.json || -L $state_dir/settings.json ]]; then
-  echo "Maslow Hands is already set up for this user; leaving it as it is."
+has_settings=0
+[[ -e $state_dir/settings.json || -L $state_dir/settings.json ]] && has_settings=1
+if (( has_settings )) && [[ -e $state_dir/enabled ]] &&
+  jq -e '.data.settings.enabled == true' <<<"$status" >/dev/null 2>&1; then
+  echo "Maslow Hands is already on for this user; leaving it as it is."
   exit 0
 fi
 
@@ -35,5 +49,5 @@ hands_step() {
   return 1
 }
 
-hands_step setup
+(( has_settings )) || hands_step setup
 hands_step on

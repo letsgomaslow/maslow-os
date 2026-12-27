@@ -1,6 +1,7 @@
 #!/bin/bash
 # First run (and the migration for existing installs) turns Maslow Hands on
-# through Hub's own setup when maslow-hands is installed, once per user.
+# through Hub's own setup when maslow-hands is installed and Hub supports
+# Hands, and retries on until Hands is enabled.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/base-test.sh"
 
@@ -24,6 +25,16 @@ MOCK
 cat > "$work/bin/maslow-hubctl" <<'MOCK'
 #!/bin/bash
 printf '%s\n' "$*" >> "$HANDS_TEST_CALLS"
+if [[ $* == "--json hands status" ]]; then
+  if [[ ${HANDS_TEST_NOHANDS:-} == 1 ]]; then
+    printf '{"ok":false,"error":{"code":"USAGE","message":"invalid choice: hands"}}\n'
+    exit 2
+  fi
+  enabled=false
+  [[ -e $HOME/.local/state/maslow-hands/enabled ]] && enabled=true
+  printf '{"ok":true,"data":{"settings":{"enabled":%s}}}\n' "$enabled"
+  exit 0
+fi
 if [[ " $* " == *" $HANDS_TEST_FAIL "* ]]; then
   printf '{"ok":false,"error":{"code":"KIT_PRESENT","message":"Remove the old test install first."}}\n'
   exit 1
@@ -41,8 +52,8 @@ run_enable() {
 
 mkdir -p "$work/home"
 run_enable "maslow-hands maslow-hub" "maslow-hubctl" || fail "enable succeeds with Hands and Hub"
-[[ $(cat "$work/calls") == $'--json hands setup\n--json hands on' ]] ||
-  fail "enable runs Hub's hands setup, then hands on" "$(cat "$work/calls")"
+[[ $(cat "$work/calls") == $'--json hands status\n--json hands setup\n--json hands on' ]] ||
+  fail "enable checks Hub's Hands support, runs setup, then on" "$(cat "$work/calls")"
 pass "first run turns Hands on through Hub's setup and on"
 
 run_enable "maslow-hub" "maslow-hubctl" || fail "enable without maslow-hands is not a failure"
@@ -51,17 +62,30 @@ run_enable "maslow-hands" "" || fail "enable without Hub is not a failure"
 [[ ! -s $work/calls ]] || fail "enable does nothing without maslow-hubctl"
 pass "nothing happens without maslow-hands or Hub"
 
+HANDS_TEST_NOHANDS=1 run_enable "maslow-hands" "maslow-hubctl" ||
+  fail "a Hub without Hands support is not a failure (no Finish setup notice)"
+[[ $(cat "$work/calls") == "--json hands status" ]] ||
+  fail "a Hub without Hands support gets no setup or on" "$(cat "$work/calls")"
+pass "a Hub without Hands support is skipped quietly"
+
 mkdir -p "$work/home/.local/state/maslow-hands"
 printf '{}\n' > "$work/home/.local/state/maslow-hands/settings.json"
-run_enable "maslow-hands" "maslow-hubctl" || fail "a set-up user is not a failure"
-[[ ! -s $work/calls ]] || fail "existing Hands settings are left alone"
+: > "$work/home/.local/state/maslow-hands/enabled"
+run_enable "maslow-hands" "maslow-hubctl" || fail "an enabled user is not a failure"
+[[ $(cat "$work/calls") == "--json hands status" ]] || fail "an enabled Hands is left alone" "$(cat "$work/calls")"
+pass "a user whose Hands is already on is left as they are"
+
+rm -f "$work/home/.local/state/maslow-hands/enabled"
+run_enable "maslow-hands" "maslow-hubctl" || fail "settings without the enabled flag retry on"
+[[ $(cat "$work/calls") == $'--json hands status\n--json hands on' ]] ||
+  fail "settings without the enabled flag retry only on" "$(cat "$work/calls")"
 rm -rf "$work/home/.local/state/maslow-hands"
-pass "a user whose Hands settings exist is left as they are"
+pass "settings without the enabled flag retry on, not setup"
 
 if HANDS_TEST_FAIL=setup run_enable "maslow-hands" "maslow-hubctl"; then
   fail "a refused setup is reported as a failure"
 fi
-[[ $(cat "$work/calls") == "--json hands setup" ]] || fail "a refused setup does not turn Hands on"
+[[ $(cat "$work/calls") == $'--json hands status\n--json hands setup' ]] || fail "a refused setup does not turn Hands on"
 grep -Fq "Remove the old test install first." "$work/err" || fail "the refusal reason is shown" "$(cat "$work/err")"
 pass "a refused setup stops before on and says why"
 

@@ -11,7 +11,9 @@ o.bind("SUPER + K", "Keybindings", "omarchy-menu-keybindings")
 -- Personal bindings load after these defaults and remain authoritative. Set
 -- omarchy_voice_binding=false before the defaults to keep this chord unused.
 -- The chord opens Maslow Hands (Hub's Hands page) when maslow-hands is
--- installed, and Voice otherwise; Super + Shift + H keeps reaching Voice.
+-- installed and the installed Hub supports Hands, and Voice otherwise.
+-- Super + Shift + H is extended Voice; plain Voice stays in the menu and
+-- `omarchy launch voice`.
 if _G.omarchy_voice_binding ~= false then
   o.bind(_G.omarchy_voice_binding or "SUPER + H", "Maslow assistant", "omarchy-launch-assistant")
 end
