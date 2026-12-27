@@ -467,9 +467,20 @@ export function mcpCard(category, { label = '', tool = '', args = null, taint = 
 }
 
 
+/**
+ * An owner-allowlisted MCP call. Connections v1 (critique C1, H3): a Maslow Connect tool runs
+ * only on the desktop profile (checked again here, live), only as a read, and only for a brain
+ * whose data tier may hold account data (the ERP rule, erpTierOk). On the desktop profile no MCP
+ * card takes Open mode's no-card shortcut (`noOpenSkip`: runs.mjs #confirm); a kiosk is unchanged.
+ */
 function mcpAssess(action, r, ctx, mode) {
   const settings = ctx.settings;
   const category = CATEGORIES.includes(r.category) ? r.category : 'standardInput';
+  if (r.source === 'connect') {
+    if (ctx.profile !== 'desktop' || (ctx.liveProfile !== undefined && ctx.liveProfile !== 'desktop')) return result('block', category, 'desktop_only');
+    if (category !== 'dataRead') return result('block', category, 'connect_read_only');
+    if (!erpTierOk(brainTier(settings, ctx))) return result('block', 'dataRead', 'ACCOUNT_TIER');
+  }
   if (mode === 'guide' && category !== 'dataRead') return result('block', category, 'guide_mode');
   let level = finalLevel(category, RISK_LEVEL(r.level), settings);
   // ERP data must not leave without a tap (WAVE1 §4.5). An outside tool's arguments go to its
@@ -482,6 +493,8 @@ function mcpAssess(action, r, ctx, mode) {
       && VOICE_MAX.includes(category) && !TOUCH_ONLY.includes(category);
     out.confirmBy = voice ? 'touch_or_voice' : 'touch_only';
     out.card = mcpCard(category, { label: r.label, tool: r.tool, args: action.args, taint });
+    // C1: on the desktop profile no MCP card takes Open's no-card shortcut (a kiosk is unchanged)
+    if (ctx.profile === 'desktop' || r.source === 'connect') out.noOpenSkip = true;
   }
   return out;
 }

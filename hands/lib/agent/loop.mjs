@@ -448,7 +448,8 @@ export async function runLoop({ goal, mode, deps }) {
 
   /**
    * run_command / launch_app (2026-12-26): judged like a read, so anything but auto is a refusal
-   * (a kiosk, Guide, sudo or a secret path; a business rule that raised it). No act window, no card.
+   * (a kiosk, Guide, sudo or a secret path; a business rule that raised it). No act window, no card,
+   * except after an account read (connections v1): then a touch-only card, and a Cancel refuses.
    * The step event names the command (40 chars); its output goes to the brain only, fenced as data.
    */
   async function host(action, snapshot) {
@@ -456,7 +457,13 @@ export async function runLoop({ goal, mode, deps }) {
     stepInfo = { snapshot, assessment: a, label: null };
     const label = action.kind === 'run_command' ? safeText(redactCommand(action.command), 40) : safeText(action.app, 40);
     emit({ type: 'step', n: steps, phase: 'act', say: action.say, action: { kind: action.kind, label }, risk: a.level });
-    if (a.level !== 'auto') {
+    // connections v1 (connect/taint.mjs): after an account read the command asks, by touch only;
+    // a Cancel or a timeout is a refusal like any other
+    if (a.level === 'confirm' && a.accountTaint === true && mode !== 'dry_run' && d.confirm) {
+      const allowed = await d.confirm(a, action);
+      checkStop();
+      if (!allowed) return { ok: false, error: 'the person did not allow it' };
+    } else if (a.level !== 'auto') {
       if (a.reason === 'privilege') return { ok: false, error: 'refused: sudo, su, pkexec and doas are never run' };
       if (a.reason === 'secret_path') return { ok: false, error: 'refused: that names a secret path Hands never touches' };
       return { ok: false, error: `refused (${safeText(a.reason, 40)})` };

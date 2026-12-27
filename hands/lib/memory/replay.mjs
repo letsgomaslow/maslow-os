@@ -19,6 +19,7 @@
 
 import { fill, hasAsk, SLOT_NAME_RE } from './intent.mjs';
 import { resolveLocator, pathMatches } from './locate.mjs';
+import { isConnectName } from '../connect/connect.mjs';
 
 /** Replayed steps that fail before the run is handed to the brain. */
 export const MAX_FAILED_REPLAYS = 2;
@@ -255,7 +256,8 @@ export function createReplayBrain({ procedure, params = {}, fallback, lastSnapsh
         return brain(input);
       }
       const step = steps[idx];
-      const offered = new Set((input.tools ?? []).map((t) => t?.name).filter(Boolean));
+      // connections v1: a Maslow Connect tool is never replayed (runs.mjs skips such procedures too)
+      const offered = new Set((input.tools ?? []).map((t) => t?.name).filter((n) => n && !isConnectName(n)));
       offered.add('done');
       const call = forceHeal === idx ? null : callFor(step, idx + 1, offered);
       if (call) {

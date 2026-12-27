@@ -52,6 +52,8 @@ import { gateProfile, stepPermit } from '../access/write-gate.mjs';
 import { createSteerQueue, steeredEvent } from '../agent/steer.mjs';
 import { answerShare, capAnswer } from '../agent/answer.mjs';
 import { KIOSK_LOOKUP_KINDS } from '../agent/tools.mjs';
+import { accountGate, keepAccountGate } from '../connect/taint.mjs';
+import { isConnectName } from '../connect/connect.mjs';
 import { GROQ_BUSY_SAY, GROQ_TOO_LARGE_SAY, GROQ_WAIT_SAY } from '../providers/groq.mjs';
 
 /** Recent run events replayed to a subscriber that arrives after `start` returned. */
@@ -303,9 +305,11 @@ export class RunManager {
    * Start a run (§3.1 `start`). Returns at once; the run continues in the background.
    * @param {object} conn
    * @param {{goal:string, mode:string, origin:{by:string, session?:string, turn?:string}}} req
+   * @param {{fromHub?:boolean}} [o]  set by the engine only, after it checked the socket peer is
+   *   Hub's helper (connections v1, H6); never read from the request
    * @returns {{run:string, mode:string}}
    */
-  start(conn, req) {
+  start(conn, req, { fromHub = false } = {}) {
     const s = this.d.loadSettings();
     if (s.error) throw new HandsError('HANDS_DISABLED', 'settings are invalid');
     if (!s.enabled || this.killed) throw new HandsError('HANDS_OFF', 'Hands is switched off');
@@ -339,6 +343,12 @@ export class RunManager {
       steer: createSteerQueue(), steered: false,
       // Hands Live (WIRING.md 4): the page addresses this run looked at, for sensitiveScreen()
       urls: new Set(),
+      // connections v1: the owner's Maslow Connect servers only for a desktop run the owner started
+      // from Hub or the overlay (never voice, the CLI, `hands mcp` or another agent: H6); after a
+      // Connect read the run is `accountRead` (connect/taint.mjs), and a run that used one is
+      // never saved as steps
+      ownerAccounts: wideSettings(s.settings).profile === 'desktop' && (fromHub === true || (!!conn && conn === this.uiConn)),
+      accountRead: false, accountOrigin: null, connectUsed: false,
     };
     run.audience = this.#audience(run);
     this.run = run;
@@ -942,7 +952,7 @@ export class RunManager {
     const mcpOk = !run.preset || run.preset.mcp === 'on' || (run.preset.mcp === 'staff' && run.staff);
     if (run.mode !== 'guide' && this.d.mcp && mcpOk) {
       try {
-        run.mcp = this.d.mcp({ audience: run.audience, profile: run.profile, settings: s }) ?? null;
+        run.mcp = this.d.mcp({ audience: run.audience, profile: run.profile, settings: s, owner: run.ownerAccounts === true }) ?? null;
         await run.mcp?.start();
       } catch (e) {
         this.d.log?.info?.('mcp start failed', { error: e });
@@ -983,6 +993,8 @@ export class RunManager {
     } catch {
       hit = null;
     }
+    // connections v1: steps that called a Maslow Connect tool are never replayed
+    if (hit && (hit.procedure?.steps ?? []).some((st) => st?.kind === 'tool' && isConnectName(st.args?.tool))) hit = null;
     if (!hit) return provider;
     run.replayId = hit.procedure.id;
     run.replay = createReplayBrain({
@@ -1003,7 +1015,7 @@ export class RunManager {
     if (!store) return;
     try {
       // wave 3 §1.6: a steered run is not recorded (its steps follow two requests, not the goal)
-      const p = run.steered ? null : run.recorder?.finish({ ok: outcome === 'done', code: null, mode: run.mode }) ?? null;
+      const p = run.steered || run.connectUsed ? null : run.recorder?.finish({ ok: outcome === 'done', code: null, mode: run.mode }) ?? null;
       // A run the saved steps drove start to end taught nothing new; a healed one goes back to review.
       const st = run.replay?.stats();
       const plainReplay = !!st && st.healed === 0 && !st.handedOver;
@@ -1198,7 +1210,7 @@ export class RunManager {
     const grantedFor = (t, snapshot) => this.#hasGrant(t, snapshot?.origin);
     const toolRisk = (name) => {
       const m = run.mcp?.resolve?.(name);
-      if (m) return { mcp: true, category: m.category, level: m.level, label: m.label, tool: m.tool };
+      if (m) return { mcp: true, category: m.category, level: m.level, label: m.label, tool: m.tool, source: m.source ?? 'local' };
       return b.toolEffect?.(name) ?? null;
     };
     const ctxFor = (snapshot) => {
@@ -1223,6 +1235,8 @@ export class RunManager {
         profile: run.profile,
         // 2026-12-26 review: the profile now (the kiosk flag may have appeared since the run started)
         liveProfile: wideSettings(settings).profile,
+        // connections v1 (connect/taint.mjs): the run read account data, and on which page
+        accountRead: run.accountRead === true, accountOrigin: run.accountOrigin ?? null, snapshot,
       };
     };
 
@@ -1279,7 +1293,10 @@ export class RunManager {
         ctx.focusTarget = b.windowAt?.(action.w) ?? null;
         ctx.granted = grantedFor(ctx.focusTarget, snapshot);
       }
-      const a = this.#raise(run, action, snapshot, this.assessFn(action, snapshot, ctx), ctx, extra);
+      // connections v1: after an account read the gate raises first, and what it set survives the
+      // rules and the preset (they only raise); on the desktop no MCP card skips its card in Open
+      let a = keepAccountGate(this.#raise(run, action, snapshot, accountGate(action, this.assessFn(action, snapshot, ctx), ctx), ctx, extra));
+      if (action.kind === 'tool' && a.level === 'confirm' && run.profile === 'desktop' && run.mcp?.resolve?.(action.name)) a = { ...a, noOpenSkip: true };
       // wave 3 §2.1 (R2-6): on the desktop profile (or a kiosk that opted in) an approved non-ERP
       // app may write to its own site during any step; the ERP and refused steps are unchanged.
       if (a.permit && ctx.route === 'cdp') {
@@ -1328,6 +1345,18 @@ export class RunManager {
         }
         if (action.kind === 'tool' && run.mcp?.resolve?.(action.name)) {
           // An owner-allowlisted MCP tool (WAVE1 §5.3): the result is data, capped and fenced by the loop.
+          const connect = run.mcp.resolve(action.name)?.source === 'connect';
+          if (connect) {
+            // connections v1: the kiosk flag may have appeared; then every Connect server stops now
+            if (!stillDesktop()) {
+              await run.mcp.stopConnect?.().catch(() => {});
+              return { ok: false, refused: 'desktop_only', error: 'refused: this machine is a kiosk now' };
+            }
+            // whatever comes back is account data: the rest of the run is gated (connect/taint.mjs)
+            run.accountRead = true;
+            run.connectUsed = true;
+            if (run.accountOrigin === null && b.route !== 'desktop') run.accountOrigin = lastSnap?.origin ?? null;
+          }
           const r = await run.mcp.call(action.name, action.args ?? {}, { signal: run.ac.signal });
           this.#auditStep(run, action, assessment, null);
           const note = r?.images?.length ? 'the tool sent an image, which is not shown' : undefined;
@@ -1487,13 +1516,21 @@ export class RunManager {
       toolScope: () => {
         const ok = this.#imagesOk(run, { snapshot: lastSnap }).ok;
         const desk = (hostOk || prefsOk) && stillDesktop();
+        // connections v1: once the kiosk flag appears, every Maslow Connect server of the run stops
+        if (run.mcp?.stopConnect && !run.connectStopped && !stillDesktop()) {
+          run.connectStopped = true;
+          Promise.resolve(run.mcp.stopConnect()).catch(() => {});
+        }
         return {
           route: b.route === 'desktop' ? 'desktop' : 'dom',
           images: ok && !!lastSnap?.wide?.image,
           look: ok,
           windows: b.windowsAvailable === true,
           lookup: !!run.kb,
-          extra: run.mode === 'guide' ? [] : [...(b.toolDecls?.() ?? []), ...(run.mcp?.decls?.() ?? [])],
+          // connections v1 (H3): Connect tools only while this is a desktop and the brain's data
+          // tier may hold account data (the ERP rule); risk/policy refuses a call otherwise too
+          extra: run.mode === 'guide' ? [] : [...(b.toolDecls?.() ?? []),
+            ...(run.mcp?.decls?.({ connect: stillDesktop() && erpTierOk(brainRow(settingsNow())?.dataTier) }) ?? [])],
           commands: hostOk && desk,
           apps: hostOk && desk ? hostApps() : [],
           prefs: prefsOk && desk,
@@ -1544,6 +1581,11 @@ export class RunManager {
       } : undefined,
       // wave 2 (WAVE2 §2.1): every settled step goes to the recorder (it keeps typed text only until finish)
       onStep: run.recorder ? ({ action, snapshot, assessment, label, result }) => {
+        // connections v1 (M1): a Connect step is never recorded, and its run is never saved as steps
+        if (action?.kind === 'tool' && (isConnectName(action.name) || run.mcp?.resolve?.(action.name)?.source === 'connect')) {
+          run.connectUsed = true;
+          return;
+        }
         run.recorder.step({ action, snapshot, label, assessment, ok: result?.ok !== false && !result?.dry_run });
       } : undefined,
       beforeAct: async () => {
@@ -1853,7 +1895,8 @@ export class RunManager {
     // Open mode without restrictions (decisions.md 2026-12-23 12:45): no Allow card; the step goes
     // ahead as if allowed, with the same permit an allowed card gives. settings.openAsk true puts
     // the cards back (the confirmation floor of 12:35). The trust layer still shows every step.
-    if (openNoAsk(run, this.d.loadSettings().settings)) {
+    // connections v1: never for a card that must be seen (an MCP call on the desktop, after an account read)
+    if (a?.noOpenSkip !== true && openNoAsk(run, this.d.loadSettings().settings)) {
       run.lastAnswerBy = 'open';
       return Promise.resolve(true);
     }

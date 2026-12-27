@@ -4,7 +4,8 @@
 // run ends. Typed text stays in this closure only until finish(), which turns every typed
 // value into a slot and drops the rest. Nothing is recorded for a run that failed, was
 // stopped, ran in Guide or dry run, touched a login page, or has more than
-// MAX_PROCEDURE_STEPS steps; refused and failed steps are left out of the procedure.
+// MAX_PROCEDURE_STEPS steps, or called a Maslow Connect tool (connections v1); refused and
+// failed steps are left out of the procedure.
 
 import { randomBytes } from 'node:crypto';
 import { safeText } from '../log.mjs';
@@ -13,6 +14,7 @@ import {
   MAX_TEMPLATE_CHARS,
 } from './intent.mjs';
 import { locatorFor, pathPatternOf } from './locate.mjs';
+import { isConnectName } from '../connect/connect.mjs';
 
 /** A procedure has at most this many steps (WAVE2 §2.1). */
 export const MAX_PROCEDURE_STEPS = 40;
@@ -60,6 +62,12 @@ export function createRecorder({ appId, request, route = 'dom', clock = { now: (
       // A login page is never part of a procedure, and neither is the run around it.
       if (snapshot?.login) {
         refused = 'login_page';
+        return;
+      }
+      // connections v1 (M1): a Maslow Connect tool's arguments and results are the owner's account
+      // data; such a step is never saved, and neither is the run around it
+      if (action.kind === 'tool' && isConnectName(action.name)) {
+        refused = 'connect';
         return;
       }
       // Refused and failed steps are left out (the brain tried something else).
