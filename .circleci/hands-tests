@@ -30,6 +30,13 @@ for file in test/*.test.mjs; do
   fi
 done
 
+# hands-machine-setup installs pdftotext; a skipped PDF intake test means it
+# went missing, which would hide that test, so count it as a failure.
+if grep -Fq 'pdftotext is not installed' "$OUT/logs/kb-intake.log" 2>/dev/null; then
+  printf 'FAIL test/kb-intake.test.mjs: the PDF test was skipped (no pdftotext)\n'
+  failed+=("test/kb-intake.test.mjs (PDF test skipped)")
+fi
+
 printf '\n%d of %d test files failed\n' "${#failed[@]}" "$total"
 if (( ${#failed[@]} > 0 )); then
   printf '  %s\n' "${failed[@]}"

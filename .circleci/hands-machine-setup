@@ -6,6 +6,8 @@
 #     really runs;
 #   - a systemd user manager with its session bus (lingering), so
 #     `systemd-run --user --scope` really runs;
+#   - pdftotext (poppler-utils), so the knowledge intake's PDF test runs
+#     instead of skipping (Maslow OS ships poppler);
 #   - Node 26 installed by mise at ~/.local/share/mise/installs/node/26, the
 #     node bin/hands pins and the peers test runs as the CLI.
 # Runs as the machine's ordinary user (circleci), with passwordless sudo.
@@ -16,7 +18,8 @@ set -euo pipefail
 
 sudo apt-get update
 sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
-  bubblewrap dbus-user-session iproute2 curl ca-certificates
+  bubblewrap dbus-user-session iproute2 curl ca-certificates poppler-utils
+pdftotext -v
 
 knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
 if [[ -e $knob ]]; then
