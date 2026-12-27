@@ -54,7 +54,8 @@ BOOT_HINT = re.compile(
 # contain any of them, because a name-based map cannot see inside files.
 CONTENT_TERMS = ("cryptsetup", "luks", "mkinitcpio", "limine", "/etc/kernel", "greetd", "pam.d",
                  "faillock", "sudoers", "/etc/pacman", "mirrorlist", "crypttab", "bootctl",
-                 "efibootmgr", "sbctl")
+                 "efibootmgr", "sbctl", "plymouth", "/usr/lib/modules", "systemctl enable",
+                 "/etc/systemd/system")
 CONTENT_RE = re.compile("|".join(re.escape(t) for t in CONTENT_TERMS), re.I)
 LABELS = {
     "upstream-sync": ("1d76db", "Automated upstream Omarchy sync"),
@@ -163,12 +164,18 @@ def classify_paths(paths, rules, maslow_added=frozenset(), maslow_modified=froze
     return result
 
 
-def compute_risk(classes, conflicts, commit_count, max_commits):
-    """Deterministic risk label. Returns (level, reasons)."""
+def compute_risk(classes, conflicts, commit_count, max_commits, content=None):
+    """Deterministic risk label. Returns (level, reasons).
+
+    `content` is {path: term} for upstream-classed files whose content mentions a
+    CONTENT_TERMS string; any such file sends the batch to review."""
     reasons = []
     level = "low"
     if conflicts:
         reasons.append(f"{len(conflicts)} conflicting file(s)")
+    if content:
+        terms = ", ".join(sorted(set(content.values())))
+        reasons.append(f"{len(content)} upstream-classed file(s) mention boot, login, service or package terms ({terms})")
     if classes.get("risky"):
         reasons.append(f"{len(classes['risky'])} risky path(s) (boot/kernel/limine/mkinitcpio/update/migrations/CI)")
     if classes.get("owned"):
@@ -277,6 +284,11 @@ def load_rules(path="DOWNSTREAM.md", ref=None):
     return parse_paths_map(text)
 
 
+def load_reviewed(path="DOWNSTREAM.md"):
+    """The `reviewed` globs of the maslow-map-allow block: [(glob, regex)]."""
+    return parse_map_allow(open(path, encoding="utf-8").read())["reviewed"]
+
+
 # --------------------------------------------------------------------------
 # Range analysis
 # --------------------------------------------------------------------------
@@ -292,11 +304,14 @@ def merge_tree(ours, theirs):
     raise SyncError(f"git merge-tree failed: {mt.stderr.strip()}")
 
 
-def analyse(base, target, rules, max_commits, head=None):
+def analyse(base, target, rules, max_commits, head=None, reviewed=()):
     """Classify what upstream `target` brings into `base`.
 
     `head` is the sync branch tip when one exists (it may hold a person's conflict
-    resolution); conflicts are measured between `base` and `head`.
+    resolution); conflicts are measured between `base` and `head`. Upstream-classed
+    changed files whose content at `target` mentions a CONTENT_TERMS string (and
+    that `reviewed` does not allow-list) raise the risk, so the batch goes to
+    review even if the map missed them.
     """
     mb = git("merge-base", base, target)
     upstream_changed = names(mb, target)
@@ -305,7 +320,9 @@ def analyse(base, target, rules, max_commits, head=None):
     classes = classify_paths(upstream_changed, rules, maslow_added, maslow_modified)
     tree, conflicts = merge_tree(base, head or target)
     commits = count(f"{base}..{target}")
-    risk, reasons = compute_risk(classes, conflicts, commits, max_commits)
+    content = {f: t for f, t in content_hits(target, classes["upstream"]).items()
+               if not _reviewed(f, reviewed)}
+    risk, reasons = compute_risk(classes, conflicts, commits, max_commits, content)
     return {
         "base": git("rev-parse", base),
         "target": git("rev-parse", target),
@@ -313,6 +330,7 @@ def analyse(base, target, rules, max_commits, head=None):
         "commits": commits,
         "classes": classes,
         "conflicts": conflicts,
+        "content_flagged": content,
         "tree": tree,
         "risk": risk,
         "risk_reasons": reasons,
@@ -437,6 +455,8 @@ def ai_input(analysis):
         parts.append(f"{cls} files ({len(files)}):")
         parts += files[:300]
     parts.append(f"conflicts: {', '.join(analysis['conflicts']) or 'none'}")
+    flagged = analysis.get("content_flagged") or {}
+    parts.append(f"upstream-classed files with boot/login/service/package terms: {', '.join(sorted(flagged)) or 'none'}")
     parts.append("diffstat:")
     parts.append(git("diff", "--shortstat", analysis["merge_base"], analysis["target"]))
     return "<upstream_data>\n" + "\n".join(parts) + "\n</upstream_data>"
@@ -565,8 +585,10 @@ def summary_markdown(analysis, decision, reasons, ai, base_note, upstream_url):
     lines.append("| --- | ---: |")
     for cls in CLASSES:
         lines.append(f"| {cls} | {len(analysis['classes'][cls])} |")
+    content = [f"{f} ({t})" for f, t in sorted(analysis.get("content_flagged", {}).items())]
     for title, files in (("Conflicting files", analysis["conflicts"]),
-                         *[(f"{c} files", analysis["classes"][c]) for c in ("risky", "owned", "shared")]):
+                         *[(f"{c} files", analysis["classes"][c]) for c in ("risky", "owned", "shared")],
+                         ("Upstream-classed files with boot, login, service or package terms", content)):
         if files:
             shown = "\n".join(f"- {md_code(f)}" for f in files[:200])
             more = f"\n- ... {len(files) - 200} more" if len(files) > 200 else ""
@@ -941,7 +963,8 @@ def cmd_mirror(args):
 
 def cmd_classify(args):
     rules = load_rules(args.paths_map)
-    print(json.dumps(analyse(args.base, args.target, rules, args.max_commits), indent=2))
+    print(json.dumps(analyse(args.base, args.target, rules, args.max_commits,
+                             reviewed=load_reviewed(args.paths_map)), indent=2))
     return 0
 
 
@@ -962,19 +985,28 @@ def content_flagged(hits, rules, reviewed=()):
             if classify_path(f, rules) == "upstream" and not _reviewed(f, reviewed)}
 
 
-def content_hits(ref):
-    """{path: first matching term} for every text file in `ref` that contains a CONTENT_TERMS string."""
+def content_hits(ref, paths=None):
+    """{path: first matching term} for every text file in `ref` that contains a
+    CONTENT_TERMS string; only files in `paths` when it is given (an empty list
+    means no files)."""
     pattern = "|".join(re.escape(t) for t in CONTENT_TERMS)
-    p = run(["git", "grep", "-I", "-i", "-o", "-E", "--max-count", "1", "-e", pattern, ref], check=False)
-    if p.returncode not in (0, 1):
-        raise SyncError(f"git grep failed: {p.stderr.strip()}")
+    if paths is None:
+        chunks = [[]]
+    else:
+        paths = sorted(set(paths))
+        chunks = [paths[i:i + 200] for i in range(0, len(paths), 200)]
     hits = {}
-    for line in p.stdout.splitlines():
-        # <ref>:<path>:<match>; the ref and the match contain no ':' here, a path may.
-        rest = line[len(ref) + 1:] if line.startswith(ref + ":") else line
-        path, _, term = rest.rpartition(":")
-        if path:
-            hits.setdefault(path, term.lower())
+    for chunk in chunks:
+        spec = ["--", *(":(literal)" + f for f in chunk)] if chunk else []
+        p = run(["git", "grep", "-I", "-i", "-o", "-E", "--max-count", "1", "-e", pattern, ref, *spec], check=False)
+        if p.returncode not in (0, 1):
+            raise SyncError(f"git grep failed: {p.stderr.strip()}")
+        for line in p.stdout.splitlines():
+            # <ref>:<path>:<match>; the ref and the match contain no ':' here, a path may.
+            rest = line[len(ref) + 1:] if line.startswith(ref + ":") else line
+            path, _, term = rest.rpartition(":")
+            if path:
+                hits.setdefault(path, term.lower())
     return hits
 
 
@@ -1038,6 +1070,7 @@ def cmd_new_tag(args):
 def cmd_sync(args):
     gh = GH(args.repo, args.dry_run)
     rules = load_rules(args.paths_map)
+    reviewed = load_reviewed(args.paths_map)
     reviewers = [r.strip() for r in args.reviewers.split(",") if r.strip()]
     upstream_url = "https://github.com/omacom/omarchy"
     if args.no_gh and not args.dry_run:
@@ -1065,15 +1098,16 @@ def cmd_sync(args):
                 target = upstream_target_of(head)
         else:
             target = upstream_target_of(head)
-        analysis = analyse(base, target, rules, args.max_commits, head=head)
+        analysis = analyse(base, target, rules, args.max_commits, head=head, reviewed=reviewed)
         if increment_conflicts:
             analysis["conflicts"] = sorted(set(analysis["conflicts"]) | set(increment_conflicts))
             analysis["risk"], analysis["risk_reasons"] = compute_risk(
-                analysis["classes"], analysis["conflicts"], analysis["commits"], args.max_commits)
+                analysis["classes"], analysis["conflicts"], analysis["commits"], args.max_commits,
+                analysis["content_flagged"])
             analysis["risk_reasons"].append("newer upstream commits conflict with this branch; resolve here or close the PR")
     else:
         target = pick_batch_target(base, args.upstream, args.max_commits)
-        analysis = analyse(base, target, rules, args.max_commits)
+        analysis = analyse(base, target, rules, args.max_commits, reviewed=reviewed)
         if analysis["commits"] == 0:
             print("nothing to sync: maslow already contains upstream")
             if not args.no_gh:
@@ -1126,7 +1160,8 @@ def cmd_evaluate(args):
     branch, head = pr["headRefName"], pr["headRefOid"]
     git_remote(args.origin_remote, "fetch", "--no-tags", args.origin_remote, f"+refs/heads/{branch}:refs/remotes/{args.origin_remote}/{branch}")
     base, base_note = choose_base(args.main, args.maslow)
-    analysis = analyse(base, upstream_target_of(head), rules, args.max_commits, head=head)
+    analysis = analyse(base, upstream_target_of(head), rules, args.max_commits, head=head,
+                       reviewed=load_reviewed(args.paths_map))
     ai = maybe_ai(analysis, args)
     finish_analysis(analysis, ai)
     decision, reasons = act(gh, pr["number"], head, analysis, args, ai, reviewers, base_note,

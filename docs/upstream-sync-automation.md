@@ -67,13 +67,13 @@ Otherwise the job stops with the list of offending files and the owner steps. An
 
    | Class | Meaning | Source |
    | --- | --- | --- |
-   | `risky` | boot chain, kernel, initramfs, bootloader, splash, login manager, lock screen and PAM, faillock, sudoers drop-ins, disk encryption, TPM, Secure Boot, snapshots, system services, polkit, every hardware installer, pacman, channels and package lists, updater, migrations, `.github`, `.circleci` | `risky` lines (keywords match file and directory names) |
+   | `risky` | boot chain, kernel, initramfs, bootloader, splash, login manager, lock screen and PAM, faillock, sudoers drop-ins, disk encryption, TPM, Secure Boot, snapshots, system services and their defaults (`default/systemd/**`), the desktop session units (`etc/systemd/user/omarchy-*`), first-boot provisioning units and scripts, tmpfiles and udev rules, kernel-module helpers, installers that enable system services, polkit, every hardware installer, pacman, channels and package lists, updater, migrations, `.github`, `.circleci` | `risky` lines (keywords match file and directory names) |
    | `owned` | Maslow product areas (identity, README/AGENTS/CLAUDE, Hub, Voice, onboarding, first run, Maslow docs and tests) | `owned` lines, plus every file Maslow added since the last sync |
    | `shared` | upstream files carrying a deliberate Maslow change | `shared` lines, plus every upstream file Maslow has modified or deleted |
    | `upstream` | everything else, carried unchanged | — |
 
    Precedence is `risky` > `owned` > `shared` > `upstream`.
-6. It labels the risk: `risk:high` for conflicts, any risky or owned path, or a batch over the commit limit; `risk:medium` for any shared path; `risk:low` only for upstream paths. It also adds `upstream-sync`, and `sync:conflicts` when there are conflicts.
+6. It labels the risk: `risk:high` for conflicts, any risky or owned path, any `upstream`-classed changed file whose content (at the batch target) contains one of the content terms listed under "Catching up" and is not allow-listed as `reviewed`, or a batch over the commit limit; `risk:medium` for any shared path; `risk:low` only for upstream paths. It also adds `upstream-sync`, and `sync:conflicts` when there are conflicts.
 7. It runs the optional AI risk check (below). The final label is the higher of the two risks.
 8. It posts or edits one summary comment (file names are escaped so upstream names cannot inject markdown), then decides.
 9. It opens or refreshes the `maslow` -> `main` PR (label `maslow-promotion`) whenever `maslow` has commits `main` lacks: a summary of the merges and the risky and owned files, auto-merge turned off, review requested. The bot never merges it.
@@ -84,7 +84,7 @@ The bot merges a sync PR into `maslow` (a direct `gh pr merge --merge --match-he
 
 - `MASLOW_UPSTREAM_SYNC` is `auto`.
 - There are no conflicts, in the bot's merge and in GitHub's own mergeability check.
-- The risk is `low`: no risky, owned or shared paths, and the batch is within the commit limit.
+- The risk is `low`: no risky, owned or shared paths, no changed `upstream`-classed file that mentions a content term, and the batch is within the commit limit. The content check runs inside the bot itself, so it holds even if the `upstream-sync-tool` check were missing from branch protection.
 - The AI check, if configured, says `low`. If it fails, declines or gives an unparseable answer, the PR goes to review.
 - The required CI checks on the PR are all green. While they are pending the decision is `wait`, and the next scheduled `evaluate` looks again. If no required checks are reported within the grace period, the PR goes to review.
 - The branch tip is exactly the bot's clean merge of a commit on the `quattro` mirror, on top of `maslow`, `main` or the bot's own clean integration merge. Hand edits, extra commits, conflict resolutions, or a `sync/upstream-*` branch someone pushed by hand all go to review. PRs from forks are ignored.
@@ -103,7 +103,7 @@ None of this is switched on by the branch that adds it. In order:
 
 ### 1. Merge to `main`
 
-Merge this work into `main` through a reviewed PR. Scheduled triggers run the config on the branch they name, normally `main`, and the `upstream-sync` workflow refuses any other branch. When `hands-v2` (which has its own `.circleci/config.yml`) is merged as well, resolve the add/add conflict as the comment at the top of `.circleci/config.yml` says: the `brand` and `source` jobs are identical in both files; add `hands-v2`'s `hands` job and its `- hands` line under `workflows.maslow.jobs`.
+Merge this work into `main` through a reviewed PR. Scheduled triggers run the config on the branch they name, normally `main`, and the `upstream-sync` workflow refuses any other branch. When `hands-v2` (which has its own `.circleci/config.yml`) is merged as well, resolve the add/add conflict as the comment at the top of `.circleci/config.yml` says: keep this file, take `hands-v2`'s `brand` and `source` jobs if they changed since (as of `hands-v2` `6b28844b3` they are identical, including `gawk` in `source`, which CircleCI's image needs because its `awk` is mawk), and add `hands-v2`'s `hands` job and its `- hands` line under `workflows.maslow.jobs`. Compare the two `source` jobs before committing the merge.
 
 ### 2. GitHub: turn off Actions
 
@@ -159,6 +159,19 @@ Then restrict it, on the same context page:
 - **Expression restrictions:** `pipeline.git.branch == "main" and not job.ssh.enabled`. A job on any other branch, or a "Rerun job with SSH", cannot use the context.
 - **Security groups** (organisations connected through the GitHub OAuth app only): limit it to a group holding the owner. Schedules then need the owner as their actor (step 6).
 
+**Check the branch restriction once (owner step).** GitHub App pipelines can take their config from one branch and check out another (the Trigger Pipeline form and the v2 API take `config.branch` and `checkout.branch` separately). If `pipeline.git.branch` names the checkout branch, someone with CircleCI write access could run a config from their own branch with checkout `main` and pass the restriction. Test it before setting `MASLOW_UPSTREAM_SYNC` to anything but `off`:
+
+1. Push a scratch branch, e.g. `ctx-test`, whose `.circleci/config.yml` has one job that uses the `maslow-upstream-sync` context and only runs `[ -n "${MASLOW_UPSTREAM_SYNC+x}" ] && echo CONTEXT-VISIBLE || echo context-hidden` (it prints nothing secret).
+2. Trigger Pipeline with config branch `ctx-test` and checkout branch `main`.
+3. If the job is blocked or prints `context-hidden`, the restriction holds. If it prints `CONTEXT-VISIBLE`, find out whether context expressions can see the config branch and restrict on that too; until then keep `MASLOW_UPSTREAM_SYNC=off` and keep CircleCI project write access with the owner only.
+4. Delete the branch and record the result and the date here.
+
+Result: not yet tested.
+
+Also keep **Project Settings -> Advanced -> Pass secrets to builds from forked pull requests** off (the default); fork PRs then never see any variable, and the CI jobs need none.
+
+Anyone who can trigger pipelines on the project can run Trigger Pipeline on `main` with `upstream_dry_run=false` and start a real sync task. It runs only `main`'s own config and still obeys `MASLOW_UPSTREAM_SYNC`, so it can do no more than a scheduled run would; keep CircleCI project access to people you would trust with that.
+
 Never put the token in **Project Settings -> Environment Variables**: project variables reach every job on every branch, so any branch could read them. The context is used only by the `upstream-sync` job; CI jobs use none.
 
 How the token is handled inside the job: CircleCI exposes a context's variables to every step of the job, so the steps that need no token (`git fetch`, installing `gh`) start by unsetting them, nothing runs `set -x`, and CircleCI masks the values in the log. The script turns the credential into `GH_TOKEN` for `gh` and a push token for `git`, then deletes `MASLOW_SYNC_TOKEN` and `MASLOW_SYNC_APP_KEY` from its own environment, so the `git` and `gh` commands it starts never see the raw secrets. `git` receives the token only through `GIT_CONFIG_*` environment variables scoped to `https://github.com/letsgomaslow/maslow-os.git` (never sent to `omacom/omarchy`), never in `.git/config` or on a command line; the job also resets `origin` to a plain https URL and removes any checkout credential. The script and config that run come from `main`; upstream code is only read as git data and never executed.
@@ -202,9 +215,9 @@ CI runs exactly this on every push (job `upstream-sync-tool`, after fetching `qu
 
 - a map line that matches no file, unless it is listed as `stale` in the `maslow-map-allow` block (the deliberate guards for directories upstream may add later, such as `**/*kernel*/**` and `etc/kernel/**`);
 - an `upstream`-classed file whose **name** looks like boot, login or disk-unlock code (`--boot-report`);
-- an `upstream`-classed file whose **content** mentions `cryptsetup`, `luks`, `mkinitcpio`, `limine`, `/etc/kernel`, `greetd`, `pam.d`, `faillock`, `sudoers`, `/etc/pacman`, `mirrorlist`, `crypttab`, `bootctl`, `efibootmgr` or `sbctl` (`--content-report`, case-insensitive).
+- an `upstream`-classed file whose **content** mentions `cryptsetup`, `luks`, `mkinitcpio`, `limine`, `/etc/kernel`, `greetd`, `pam.d`, `faillock`, `sudoers`, `/etc/pacman`, `mirrorlist`, `crypttab`, `bootctl`, `efibootmgr`, `sbctl`, `plymouth`, `/usr/lib/modules`, `systemctl enable` or `/etc/systemd/system` (`--content-report`, case-insensitive). The sync job applies the same terms to every `upstream`-classed file a batch changes and raises the risk on a match.
 
-Files a person has read and found only to mention those words (translations, the manual, docs, tests, icons) are listed as `reviewed` in the allow block. It also notes `owned` lines that also match upstream files and allow-list entries that are no longer needed. At `f0e89dbf1` it is clean. On a sync PR the same job is a required check, so an upstream batch that adds a new boot or login file the map does not know turns CI red and the PR waits for review. Upstream also ships its own `bin/omarchy-voice` and `default/voice/` next to Maslow Voice; they are `upstream` for now, which the owner should confirm.
+Files a person has read and found only to mention those words (translations, the manual, docs, tests, icons) are listed as `reviewed` in the allow block. It also notes `owned` lines that also match upstream files and allow-list entries that are no longer needed. At `f0e89dbf1` it is clean. The check reads live upstream `quattro`, so when upstream adds a file that matches, every PR (the owner's too) goes red until the map or the allow block is updated; that is deliberate, and the fix is a one-line map change. On a sync PR the same job is a required check, so an upstream batch that adds a new boot or login file the map does not know turns CI red and the PR waits for review. Upstream also ships its own `bin/omarchy-voice` and `default/voice/` next to Maslow Voice; they are `upstream` for now, which the owner should confirm.
 
 `install/hardware/**` is risky as a whole, and `risky` wins over `owned`, so Maslow's own `install/hardware/apple/fix-macbookpro10-1-pstate.sh` is labelled risky. Both classes gate the same way (never auto-merged, listed in the promotion PR), so only the label differs.
 
