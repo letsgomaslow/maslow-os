@@ -1,0 +1,159 @@
+# Upstream Omarchy sync. Documented in docs/upstream-sync-automation.md.
+#
+# Controlled by the repository variable MASLOW_UPSTREAM_SYNC:
+#   off (default when unset)  do nothing
+#   mirror                    daily fast-forward of origin/quattro only
+#   pr                        mirror + weekly sync PR into main, never auto-merged
+#   auto                      pr + auto-merge when every gate passes
+#
+# This workflow never pushes main or maslow, never force-pushes, and only
+# fetches from omacom/omarchy.
+
+name: Upstream Omarchy sync
+
+on:
+  schedule:
+    - cron: "17 6 * * *" # daily: mirror quattro, sync if a new upstream tag appeared
+    - cron: "23 7 * * 1" # weekly (Monday): sync PR
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to run
+        type: choice
+        options: [sync, mirror, evaluate]
+        default: sync
+      dry_run:
+        description: Print what would happen without pushing or touching PRs
+        type: boolean
+        default: true
+  workflow_run:
+    workflows: ["Maslow OS downstream checks"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/omacom/omarchy.git
+  MASLOW_UPSTREAM_SYNC: ${{ vars.MASLOW_UPSTREAM_SYNC || 'off' }}
+  MASLOW_SYNC_MAX_COMMITS: ${{ vars.MASLOW_SYNC_MAX_COMMITS || '400' }}
+  MASLOW_SYNC_REVIEWERS: ${{ vars.MASLOW_SYNC_REVIEWERS || '' }}
+  MASLOW_SYNC_AI_MODEL: ${{ vars.MASLOW_SYNC_AI_MODEL || 'claude-opus-5-5' }}
+  DRY_RUN_FLAG: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '--dry-run' || '' }}
+
+jobs:
+  mirror:
+    name: Mirror quattro (fast-forward only)
+    if: >-
+      github.repository == 'letsgomaslow/maslow-os' &&
+      github.event_name != 'workflow_run' &&
+      (vars.MASLOW_UPSTREAM_SYNC == 'mirror' || vars.MASLOW_UPSTREAM_SYNC == 'pr' || vars.MASLOW_UPSTREAM_SYNC == 'auto') &&
+      (github.event_name == 'schedule' || inputs.action != 'evaluate')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push refs/heads/quattro only
+    outputs:
+      new_tag: ${{ steps.tag.outputs.new_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.MASLOW_SYNC_TOKEN || github.token }}
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream +refs/heads/quattro:refs/remotes/upstream/quattro
+          git fetch --no-tags upstream '+refs/tags/v*:refs/tags/upstream/v*'
+      - name: Fast-forward origin/quattro
+        run: python3 .github/scripts/upstream_sync.py $DRY_RUN_FLAG mirror
+      - name: Check for a new upstream tag
+        id: tag
+        run: |
+          if python3 .github/scripts/upstream_sync.py new-tag --upstream upstream/quattro --main origin/main; then
+            echo "new_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "new_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  sync:
+    name: Prepare sync PR
+    needs: mirror
+    if: >-
+      (vars.MASLOW_UPSTREAM_SYNC == 'pr' || vars.MASLOW_UPSTREAM_SYNC == 'auto') &&
+      (github.event.schedule == '23 7 * * 1' ||
+       (github.event_name == 'workflow_dispatch' && inputs.action == 'sync') ||
+       needs.mirror.outputs.new_tag == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # push sync/upstream-* branches only (enforced in the script)
+      pull-requests: write # open/update the sync PR, request review, enable auto-merge
+      issues: write # labels and the summary comment
+      actions: write # dispatch CI on the sync branch when no MASLOW_SYNC_TOKEN is set
+      checks: read
+      statuses: read
+    env:
+      GH_TOKEN: ${{ secrets.MASLOW_SYNC_TOKEN || github.token }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Pushes made with the built-in token do not start other workflows, so
+      # start the required checks explicitly in that case.
+      MASLOW_SYNC_DISPATCH_CI: ${{ secrets.MASLOW_SYNC_TOKEN == '' && 'maslow.yml' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.MASLOW_SYNC_TOKEN || github.token }}
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream +refs/heads/quattro:refs/remotes/upstream/quattro
+          git fetch --no-tags origin +refs/heads/quattro:refs/remotes/origin/quattro +refs/heads/maslow:refs/remotes/origin/maslow
+      - name: Create or update the sync PR
+        # In a dry run origin/quattro was not moved, so read upstream directly.
+        run: |
+          upstream_ref=origin/quattro
+          [[ -n $DRY_RUN_FLAG ]] && upstream_ref=upstream/quattro
+          python3 .github/scripts/upstream_sync.py $DRY_RUN_FLAG sync \
+            --repo "$GITHUB_REPOSITORY" --upstream "$upstream_ref" --mode "$MASLOW_UPSTREAM_SYNC"
+
+  evaluate:
+    name: Re-evaluate sync PR after CI
+    if: >-
+      github.repository == 'letsgomaslow/maslow-os' &&
+      (vars.MASLOW_UPSTREAM_SYNC == 'pr' || vars.MASLOW_UPSTREAM_SYNC == 'auto') &&
+      ((github.event_name == 'workflow_run' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.head_branch, 'sync/upstream-')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.action == 'evaluate'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
+      statuses: read
+    env:
+      GH_TOKEN: ${{ secrets.MASLOW_SYNC_TOKEN || github.token }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      # Runs the script from main. The PR branch is only read as git data and is
+      # never checked out or executed.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Fetch mirror
+        run: git fetch --no-tags origin +refs/heads/quattro:refs/remotes/origin/quattro
+      - name: Evaluate
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          python3 .github/scripts/upstream_sync.py $DRY_RUN_FLAG evaluate \
+            --repo "$GITHUB_REPOSITORY" --mode "$MASLOW_UPSTREAM_SYNC" --branch "${HEAD_BRANCH:-}"
