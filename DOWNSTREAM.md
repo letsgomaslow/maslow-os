@@ -56,7 +56,7 @@ Syntax: each line is `<class> <pattern>`, and `#` starts a comment. Patterns are
 
 Classes, highest precedence first (the first class that matches wins, so a path listed under two classes gets the stricter one):
 
-- `risky`: boot chain, kernel, initramfs, bootloader, splash, login manager and PAM, disk encryption, TPM, Secure Boot, snapshots, system services, package manager and package lists, the update pipeline, migrations, and CI. A mistake here can leave an installed machine unbootable, locked out or unable to update, or runs code on every machine at update time. Never auto-merged.
+- `risky`: boot chain, kernel, initramfs, bootloader, splash, login manager and PAM, disk encryption, TPM, Secure Boot, snapshots, system services, the desktop session units and first-boot provisioning, tmpfiles and udev rules, kernel modules, package manager and package lists, the update pipeline, migrations, and CI. A mistake here can leave an installed machine unbootable, locked out or unable to update, or runs code on every machine at update time. Never auto-merged.
 - `owned`: Maslow-owned product areas (identity, Hub, Voice, onboarding, first run, updater, package set, Maslow docs and tests). Upstream should never touch these; if it does, a person decides and Maslow's side wins unless the owner says otherwise. Never auto-merged. Files Maslow added since the last sync are also treated as `owned` automatically.
 - `shared`: upstream files Maslow has deliberately changed (branding, menus, curated defaults, docs). Take upstream's change and keep the Maslow hunk; a person checks the Maslow change survived. Never auto-merged. Upstream files Maslow has modified or deleted since the last sync are also treated as `shared` automatically.
 - everything else is `upstream`: Maslow carries it unchanged. A batch that touches only `upstream` files, merges without conflicts and passes CI is the only kind the bot may merge, and only into `maslow`.
@@ -152,6 +152,19 @@ risky   etc/sysctl.d/**
 risky   etc/systemd/system/**
 risky   etc/systemd/system.conf.d/**
 risky   etc/systemd/logind.conf.d/**
+# Desktop session start, system and user units, tmpfiles, udev rules, zram/swap
+# and kernel modules: a broken change here boots to no app or no desktop.
+risky   etc/systemd/user/omarchy-*
+risky   etc/systemd/user/omarchy-*/**
+risky   etc/tmpfiles.d/**
+risky   etc/udev/**
+risky   default/systemd/**
+risky   bin/omarchy-device-gpu-hybrid
+risky   bin/omarchy-n1x-gpu-modules
+# Installers that enable system services (firewall, cloud units, app daemons)
+risky   install/config/firewall.sh
+risky   install/config/cloud.sh
+risky   bin/omarchy-apply-app-setup
 # Installer steps that touch login, boot and hardware boot paths. Every
 # hardware installer is risky: many write /etc/mkinitcpio.conf.d, /etc/kernel
 # or limine drop-ins (nvidia.sh, n1x.sh, surface, samsung, apple/fix-t2.sh).
@@ -161,7 +174,10 @@ risky   install/hardware/**
 risky   install/config/snapper.sh
 risky   install/config/increase-lockout-limit.sh
 risky   install/helpers/image-target.sh
-risky   install/provisioning/omarchy-provision-hardware.service
+risky   install/provisioning/*.service
+risky   install/provisioning/kmscon.sh
+risky   install/provisioning/oem.sh
+risky   install/helpers/flush-packages.sh
 # Disk encryption, login manager, PAM, faillock and sudoers
 risky   bin/omarchy-drive-*
 risky   bin/omarchy-system-login*
@@ -449,4 +465,6 @@ reviewed  default/omarchy/launcher.hides
 reviewed  bin/omarchy-agent-account-add
 # Resumes an AI agent session, not hibernation
 reviewed  bin/omarchy-agent-resume
+# Draws the Plymouth shutdown image in the shell; comments and an image path only
+reviewed  shell/services/ShutdownCover.qml
 ```

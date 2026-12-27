@@ -226,6 +226,15 @@ KNOWN_BOOT_PATHS = [
     "bin/omarchy-lifecycle-dispatch", "bin/omarchy-reinstall-configs", "default/settings-runtime-profile",
     "bin/omarchy-hw-platform", "bin/omarchy-system-tiny", "bin/omarchy-system-sleep-brcmfmac",
     ".circleci/config.yml",
+    # M1 from the fourth review: session start, first-boot setup, modules, services.
+    "etc/systemd/user/omarchy-hyprland.service", "etc/systemd/user/omarchy-session.target",
+    "etc/systemd/user/omarchy-sleep-lock.service.d/10-omarchy-session.conf",
+    "install/provisioning/omarchy-provision-owner.service", "install/provisioning/kmscon.sh",
+    "install/provisioning/oem.sh", "etc/tmpfiles.d/linux-modules-cleanup.conf",
+    "etc/udev/rules.d/60-omarchy-nvme-tuning.rules", "install/helpers/flush-packages.sh",
+    "bin/omarchy-device-gpu-hybrid", "bin/omarchy-n1x-gpu-modules",
+    "default/systemd/zram-generator.conf.d/90-omarchy.conf", "default/systemd/user/omarchy-crash-watch.service",
+    "install/config/firewall.sh", "install/config/cloud.sh", "bin/omarchy-apply-app-setup",
 ]
 
 
@@ -494,6 +503,46 @@ class GitTests(unittest.TestCase):
         self.assertEqual(a["classes"]["shared"], ["README.md"])
         self.assertEqual(a["classes"]["risky"], ["migrations/1.sh"])
         self.assertEqual(a["risk"], "high")
+
+    def test_content_terms_in_upstream_files_raise_risk(self):
+        # L2 from the fourth review: the map misses a file, its content does not.
+        self.sh("git", "checkout", "-q", "quattro")
+        self.write("bin/omarchy-new-thing", "#!/bin/bash\nsudo cryptsetup luksAddKey /dev/x\n")
+        self.write("docs/unlock.md", "How cryptsetup works\n")
+        self.write("app.txt", "2\n")
+        self.commit("upstream adds an unmapped disk script")
+        a = u.analyse("main", "quattro", self.rules(), 400)
+        self.assertEqual(a["classes"]["upstream"], ["app.txt", "bin/omarchy-new-thing", "docs/unlock.md"])
+        self.assertEqual(a["content_flagged"], {"bin/omarchy-new-thing": "cryptsetup",
+                                                "docs/unlock.md": "cryptsetup"})
+        self.assertEqual(a["risk"], "high")
+        self.assertTrue(any("cryptsetup" in r for r in a["risk_reasons"]))
+        action, _ = u.decide("auto", a["risk"], a["conflicts"], "success")
+        self.assertEqual(action, "review")
+        # A reviewed glob accepts prose, but not the script.
+        reviewed = [("docs/**", u.glob_to_regex("docs/**"))]
+        a = u.analyse("main", "quattro", self.rules(), 400, reviewed=reviewed)
+        self.assertEqual(a["content_flagged"], {"bin/omarchy-new-thing": "cryptsetup"})
+        self.assertEqual(a["risk"], "high")
+        reviewed.append(("bin/omarchy-new-thing", u.glob_to_regex("bin/omarchy-new-thing")))
+        a = u.analyse("main", "quattro", self.rules(), 400, reviewed=reviewed)
+        self.assertEqual(a["content_flagged"], {})
+        self.assertEqual(a["risk"], "low")
+
+    def test_content_terms_ignore_risky_and_unchanged_files(self):
+        self.sh("git", "checkout", "-q", "quattro")
+        self.write("old.sh", "systemctl enable foo\n")
+        self.commit("unchanged later")
+        self.sh("git", "checkout", "-q", "main")
+        self.sh("git", "merge", "-q", "--no-edit", "quattro")
+        self.sh("git", "checkout", "-q", "quattro")
+        self.write("migrations/2.sh", "mkinitcpio -P\n")
+        self.write("app.txt", "3\n")
+        self.commit("upstream migration")
+        a = u.analyse("main", "quattro", self.rules(), 400)
+        self.assertEqual(a["content_flagged"], {})
+        self.assertEqual(a["classes"]["risky"], ["migrations/2.sh"])
+        self.assertEqual(u.content_hits("quattro", []), {})
 
     def test_upstream_touching_maslow_added_file_is_owned(self):
         self.sh("git", "checkout", "-q", "main")

@@ -8,9 +8,12 @@
 # See docs/upstream-sync-automation.md ("CircleCI setup").
 #
 # Merging with hands-v2: hands-v2 has its own .circleci/config.yml with the same
-# `brand` and `source` jobs (keep them identical in both) plus a `hands` job.
-# Resolve the add/add conflict by keeping this file and adding hands-v2's `hands`
-# job and its `- hands` line under workflows.maslow.jobs. Nothing else differs.
+# `brand` and `source` jobs (keep them byte-identical in both; as of hands-v2
+# 6b28844b3 they are, including `gawk` in `source`) plus a `hands` job.
+# Resolve the add/add conflict by keeping this file, taking hands-v2's `brand`
+# and `source` jobs if they have changed since, and adding hands-v2's `hands`
+# job and its `- hands` line under workflows.maslow.jobs. Compare the two
+# `source` jobs before committing the merge.
 #
 # The `maslow` workflow uses no secrets or contexts. Only the `upstream-sync` job
 # uses the `maslow-upstream-sync` context, which holds the bot token and which
@@ -52,8 +55,9 @@ jobs:
           name: Install test tools
           command: |
             sudo apt-get update
+            # gawk: cimg defaults awk to mawk; GitHub's runner image and Arch use gawk.
             sudo apt-get install --yes \
-              bc desktop-file-utils file fonts-jetbrains-mono imagemagick jq \
+              gawk bc desktop-file-utils file fonts-jetbrains-mono imagemagick jq \
               libxkbcommon-tools lua5.4 moreutils openssh-client procps python3 \
               ripgrep rsync util-linux
       - run:
