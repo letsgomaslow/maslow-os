@@ -36,11 +36,13 @@ const MODE_TEXT = {
  * @param {{mode:'guide'|'do'|'dry_run', appHints?:string, profile?:string, allowedSites?:object[]}} opts
  *   `appHints` comes from config/apps.json (trusted, written by the owner). Wave 3: `profile`
  *   (kiosk unless 'desktop') picks the audience line; `allowedSites` (owner-written labels) are the
- *   names open_site takes in Do and dry_run.
+ *   names open_site takes in Do and dry_run. 2026-12-26: `commands` / `apps` add hostRules (desktop
+ *   profile only).
  * @returns {string}
  */
-export function systemPrompt({ mode, appHints, route = 'dom', images = false, windows = false, lookup = false, profile = 'kiosk', allowedSites = [], open = false } = {}) {
-  if (route === 'desktop') return desktopSystemPrompt({ mode, appHints, images, windows, lookup, profile });
+export function systemPrompt({ mode, appHints, route = 'dom', images = false, windows = false, lookup = false, profile = 'kiosk', allowedSites = [], open = false, commands = false, apps = [] } = {}) {
+  const host = hostRules({ mode, profile, commands, apps });
+  if (route === 'desktop') return desktopSystemPrompt({ mode, appHints, images, windows, lookup, profile, host });
   const reach = mode === 'do' || mode === 'dry_run';
   // Open mode (decisions.md 2026-12-23 12:35): any site, search first, and the asking floor
   const openWeb = reach && open === true;
@@ -73,10 +75,29 @@ export function systemPrompt({ mode, appHints, route = 'dom', images = false, wi
   ];
   if (images) lines.push(...PIXEL_RULES);
   if (windows) lines.push(...WINDOW_RULES);
+  lines.push(...host);
   if (lookup) lines.push(...LOOKUP_RULES);
   const hints = safeText(appHints, MAX_HINTS_CHARS);
   if (hints) lines.push('', `About this app: ${hints}`);
   return lines.join('\n');
+}
+
+/**
+ * run_command and launch_app (2026-12-26, owner): the desktop profile in Do and dry_run, when the
+ * tools are offered (toolsFor `commands`). Empty on a kiosk. The floor still never lets Hands use a
+ * terminal window (access/modes FLOOR_DENY_CLASSES).
+ */
+export function hostRules({ mode, profile, commands = false, apps = [] } = {}) {
+  if (profile !== 'desktop' || commands !== true || mode === 'guide') return [];
+  const launch = Array.isArray(apps) && apps.length;
+  return [
+    '- Use run_command for file work, conversions, look-ups and data crunching (ls, find, grep, cp, mv, mkdir, '
+      + 'pdftotext, libreoffice --headless --convert-to, python3, jq): it runs in the background, needs no approval and '
+      + 'is faster than doing it by hand in an app. Read its output and exit code before the next step.',
+    ...(launch ? ['- To open an app, call launch_app with its id (and a file or folder to open) instead of hunting '
+      + 'through menus or the app launcher; then work in its window.'] : []),
+    '- Never open a terminal window, and never use sudo, su, pkexec or doas, ~/.ssh, keyrings, keys or credentials.',
+  ];
 }
 
 // ---- wave 1 (WAVE1-FULL-PRODUCT.md §2, §3, §5)
@@ -98,7 +119,7 @@ const LOOKUP_RULES = [
   '  the policies. When a step follows a policy, put its kb id in cite.',
 ];
 
-function desktopSystemPrompt({ mode, appHints, images, windows, lookup, profile }) {
+function desktopSystemPrompt({ mode, appHints, images, windows, lookup, profile, host = [] }) {
   const lines = [
     profile === 'desktop' ? audienceLine('desktop', 'desktop') : 'You are Maslow Hands. You operate one app window on this computer for the person who asked.',
     MODE_TEXT[mode] ?? MODE_TEXT.guide,
@@ -124,6 +145,7 @@ function desktopSystemPrompt({ mode, appHints, images, windows, lookup, profile 
     ANSWER_PROMPT_LINE,
   ];
   if (windows) lines.push(...WINDOW_RULES);
+  lines.push(...host);
   if (lookup) lines.push(...LOOKUP_RULES);
   const hints = safeText(appHints, MAX_HINTS_CHARS);
   if (hints) lines.push('', `About this app: ${hints}`);

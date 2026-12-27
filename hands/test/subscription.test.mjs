@@ -462,6 +462,8 @@ test('resolveBin follows symlinks and skips mise and other shims; brain PATH sta
   const c = scopedCommand('/opt/claude/bin/claude', ['-p'], env, { XDG_RUNTIME_DIR: '/run/user/1', DBUS_SESSION_BUS_ADDRESS: 'x' });
   assert.equal(c.file, '/usr/bin/systemd-run');
   assert.ok(c.args.includes('--scope') && c.args.includes(`MemoryMax=${BRAIN_SCOPE.memoryMax}`));
+  const ee = c.args.indexOf('--expand-environment=no');
+  assert.ok(ee >= 0 && ee < c.args.indexOf('--'), 'systemd never rewrites $ in the arguments');
   const tail = c.args.slice(c.args.indexOf('--') + 1);
   assert.deepEqual(tail, ['/usr/bin/env', '-u', 'XDG_RUNTIME_DIR', '-u', 'DBUS_SESSION_BUS_ADDRESS', '/opt/claude/bin/claude', '-p']);
   assert.equal(c.env.XDG_RUNTIME_DIR, '/run/user/1', 'systemd-run reaches the user manager');

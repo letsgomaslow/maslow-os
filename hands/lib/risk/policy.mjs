@@ -4,7 +4,8 @@
 // card text itself. The model's `say` is never read here. The level is only a
 // prediction for the card; cdp/netgate.mjs enforces the permit (§8.2).
 
-import { KEY_NAMES, ACTION_KINDS, CATEGORY_LABELS, CATEGORIES } from '../protocol.mjs';
+import { KEY_NAMES, ACTION_KINDS, HOST_KINDS, CATEGORY_LABELS, CATEGORIES } from '../protocol.mjs';
+import { commandRefusal } from '../desktop/commands.mjs';
 import { BLOCK_ALWAYS, TOUCH_ONLY, VOICE_MAX, applyFloor, erpTierOk, openAsks } from './floor.mjs';
 import { safeText } from '../log.mjs';
 import { LEVEL_RANK, CATEGORY_RANK } from './categories.mjs';
@@ -256,6 +257,7 @@ export function assess(action, snapshot, ctx) {
   if (!settings || settings.killSwitch?.engaged) return result('block', 'standardInput', 'kill_switch');
   // Settings are re-read before every act (§4.1): Hub turning Hands off or down to Guide applies at once.
   if (settings.enabled !== true) return result('block', 'standardInput', 'disabled');
+  if (HOST_KINDS.includes(kind)) return assessHost(action, ctx);
   if (WIDE_KINDS.includes(kind)) return assessWide(action, snapshot, ctx);
   // review #11: on the desktop route every input is judged by desktopAssess (app grant, declared
   // effect, AT-SPI label); the DOM rules need a page URL the desktop has not got. A `click` by mark
@@ -341,6 +343,27 @@ export function assess(action, snapshot, ctx) {
   const methods = [...new Set(findings.flatMap((f) => f.methods ?? []))];
   out.permit = permitFor(out, methods, { erp: !!ctx.erp, model: ctx.erp ? odoo.pageModel(snapshot?.url) : null });
   return out;
+}
+
+/**
+ * run_command and launch_app (owner decision 2026-12-26): free on the desktop profile in Do and
+ * dry_run, no card; refused on a kiosk (ctx.profile is the run's, from the kiosk flag) and in Guide.
+ * A privilege tool or a secret path in the text is refused here too (desktop/commands.mjs), so a
+ * business rule or preset never sees it as allowed.
+ * @param {object} action
+ * @param {RiskContext & {profile?:string}} ctx
+ * @returns {Assessment}
+ */
+export function assessHost(action, ctx) {
+  if (ctx?.profile !== 'desktop') return result('block', 'standardInput', 'desktop_only');
+  const mode = ctx.mode === 'guide' || ctx.settings?.mode === 'guide' ? 'guide' : ctx.mode;
+  if (mode === 'guide') return result('block', 'standardInput', 'guide_mode');
+  const texts = action.kind === 'run_command' ? [action.command, action.cwd] : [action.app, ...(action.args ?? [])];
+  for (const t of texts) {
+    const r = t ? commandRefusal(t) : null;
+    if (r) return result('block', 'standardInput', r.reason);
+  }
+  return result('auto', 'standardInput', action.kind);
 }
 
 /**

@@ -74,6 +74,7 @@ import { detectBridge, BRIDGE } from './mcpc/bridge.mjs';
 import { signIn as connectorSignIn, signOut as connectorSignOut, signOutOperator, sweepOperators, signedIn as connectorSignedIn } from './mcpc/signin.mjs';
 // HUB-PLAN-2026-12-24 Phase 4: push-to-talk and spoken results through OpenRouter
 import { createSpeech } from './speech/index.mjs';
+import { createHostTools } from './desktop/commands.mjs';
 import { validateRequest, MAX_GOAL_CHARS, STEER_MAX_CHARS } from './protocol.mjs';
 
 export const VERSION = '0.1.0';
@@ -1100,6 +1101,8 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     knowledge,
     mcp,
     hints,
+    // 2026-12-26 (owner): background commands and direct app launch; runs.mjs offers them to desktop-profile runs only
+    commands: deps.commands ?? createHostTools({ env, hypr: hyprRead }),
     // wave 2
     presets,
     policies,

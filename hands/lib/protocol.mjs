@@ -69,7 +69,15 @@ export const ACTION_KINDS = freeze(['click', 'type', 'key', 'scroll', 'navigate'
   // wave 1 (WAVE1-FULL-PRODUCT.md §3.1): pixel and desktop input, perception and knowledge
   'click_at', 'drag', 'press', 'type_text', 'scroll_at', 'look', 'focus_window', 'lookup', 'tool',
   // wave 3 (WAVE3.md §1.3, §1.5): open an allowed site by name or address; wait for the page
-  'open_site', 'wait']);
+  'open_site', 'wait',
+  // 2026-12-26 (owner): desktop profile only, never a kiosk (desktop/commands.mjs)
+  'run_command', 'launch_app']);
+
+/**
+ * Host kinds: a headless command and a direct app launch. Offered and allowed only on the desktop
+ * profile, with no card (risk/policy assessHost); refused on a kiosk wherever they come from.
+ */
+export const HOST_KINDS = freeze(['run_command', 'launch_app']);
 
 /** Kinds that inject input on the pixel or desktop route (risk: access/effects desktopAssess). */
 export const PIXEL_KINDS = freeze(['click_at', 'drag', 'press', 'type_text', 'scroll_at']);

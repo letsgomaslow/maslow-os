@@ -146,7 +146,9 @@ const PRESET_ID_RE = /^(lockdown|browser|presenter|staff_desktop|desktop|open|c-
 const PRESET_LINE_BY = ['hub', 'boot', 'staff_end', 'expiry', 'migrate'];
 const presetId = (v) => (typeof v === 'string' && PRESET_ID_RE.test(v) ? v : null);
 
-const STEP_TEXT = { route: 10, app: 80, title: 40, kind: 20, combo: 40, dir: 10, effect: 20, labelSource: 10, labelCategory: 40, level: 10, category: 40, by: 10 };
+const STEP_TEXT = { route: 10, app: 80, title: 40, kind: 20, combo: 40, dir: 10, effect: 20, labelSource: 10, labelCategory: 40, level: 10, category: 40, by: 10,
+  // run_command / launch_app (access/audit hostStepLine): the command text, never its output
+  command: 300, cwd: 120, refused: 40 };
 const STEP_RULE_RE = /^[a-z0-9-]{1,40}$/;
 /** wave 3 §2.1: the step's network tally (counts only; netgate.closeWindow). */
 export const STEP_NET_KEYS = Object.freeze(['writes', 'blocked', 'quietBlocked', 'quietWrites', 'sameSiteWrites', 'wsFrames']);
@@ -173,6 +175,8 @@ export function appendStep(entry, opts = {}) {
   }
   for (const k of ['point', 'to']) if (k in entry) record[k] = pair(entry[k]);
   for (const k of ['len', 'via', 'amount']) if (k in entry) record[k] = Number.isSafeInteger(entry[k]) ? entry[k] : null;
+  for (const k of ['exit', 'ms']) if (k in entry && Number.isSafeInteger(entry[k])) record[k] = entry[k];
+  for (const k of ['timedOut', 'window']) if (typeof entry[k] === 'boolean') record[k] = entry[k];
   if (entry.unverified === true) record.unverified = true;
   if (typeof entry.rule === 'string' && STEP_RULE_RE.test(entry.rule)) record.rule = entry.rule;
   if (entry.net && typeof entry.net === 'object') {

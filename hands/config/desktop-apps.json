@@ -1,5 +1,5 @@
 {
-  "_about": "App labels and hints for the system prompt (lib/knowledge/hints.mjs). Keys: a Hyprland window class, a class prefix ending in *, or web:<origin> for sites not in apps.json. Hints are short owner guidance, at most 600 characters; they are not rules (the gate decides).",
+  "_about": "App labels and hints for the system prompt (lib/knowledge/hints.mjs). Keys: a Hyprland window class, a class prefix ending in *, or web:<origin> for sites not in apps.json. Hints are short owner guidance, at most 600 characters; they are not rules (the gate decides). `launch` (id, argv, cls when the window class is not the key, aliases, waitMs) is how launch_app starts the app (lib/desktop/commands.mjs); a terminal is never launchable.",
 
   "web:https://excalidraw.com": {
     "label": "Excalidraw",
@@ -28,42 +28,67 @@
 
   "libreoffice-writer": {
     "label": "LibreOffice Writer",
-    "hints": "Word processor. Click in the page and type. The paragraph style box at the left of the toolbar sets headings. Ctrl+B bold, Ctrl+I italic, Ctrl+Z undo, Ctrl+S save (it may ask which file format to keep)."
+    "hints": "Word processor. Click in the page and type. The paragraph style box at the left of the toolbar sets headings. Ctrl+B bold, Ctrl+I italic, Ctrl+Z undo, Ctrl+S save (it may ask which file format to keep).",
+    "launch": {"id": "writer", "argv": ["libreoffice", "--writer"], "aliases": ["word", "document"], "waitMs": 20000}
   },
   "libreoffice-calc": {
     "label": "LibreOffice Calc",
-    "hints": "Spreadsheet. The Name Box at the top left jumps to a cell: click it, type a cell such as B2, press Enter. Type into a cell and press Enter or Tab. Formulas start with =. Ctrl+Z undo, Ctrl+S save."
+    "hints": "Spreadsheet. The Name Box at the top left jumps to a cell: click it, type a cell such as B2, press Enter. Type into a cell and press Enter or Tab. Formulas start with =. Ctrl+Z undo, Ctrl+S save.",
+    "launch": {"id": "calc", "argv": ["libreoffice", "--calc"], "aliases": ["spreadsheet", "excel"], "waitMs": 20000}
   },
   "libreoffice-impress": {
     "label": "LibreOffice Impress",
-    "hints": "Slides. The slide list is on the left. Click a placeholder on the slide to type into it. Slide, New Slide adds a slide. Ctrl+Z undo, Ctrl+S save."
+    "hints": "Slides. The slide list is on the left. Click a placeholder on the slide to type into it. Slide, New Slide adds a slide. Ctrl+Z undo, Ctrl+S save.",
+    "launch": {"id": "impress", "argv": ["libreoffice", "--impress"], "aliases": ["slides", "powerpoint", "presentation"], "waitMs": 20000}
   },
   "libreoffice-draw": {
     "label": "LibreOffice Draw",
-    "hints": "Drawing and diagrams. Shapes, lines and connectors are on the drawing toolbar. Pick one, then drag on the page. Double-click a shape to type in it. Ctrl+Z undo, Ctrl+S save."
+    "hints": "Drawing and diagrams. Shapes, lines and connectors are on the drawing toolbar. Pick one, then drag on the page. Double-click a shape to type in it. Ctrl+Z undo, Ctrl+S save.",
+    "launch": {"id": "draw", "argv": ["libreoffice", "--draw"], "waitMs": 20000}
   },
   "Pinta": {
     "label": "Pinta",
-    "hints": "Paint program. Tools are on the left; pick one, then drag on the image. Ctrl+Z undoes. Saving may ask for a file name and format."
+    "hints": "Paint program. Tools are on the left; pick one, then drag on the image. Ctrl+Z undoes. Saving may ask for a file name and format.",
+    "launch": {"id": "pinta", "argv": ["pinta"], "cls": "com.github.PintaProject.Pinta", "aliases": ["image editor", "paint"], "waitMs": 15000}
   },
   "md.obsidian.Obsidian": {
     "label": "Obsidian",
-    "hints": "Markdown notes. Ctrl+N makes a new note, Ctrl+O opens a note by name. Type Markdown in the editor; it saves by itself."
+    "hints": "Markdown notes. Ctrl+N makes a new note, Ctrl+O opens a note by name. Type Markdown in the editor; it saves by itself.",
+    "launch": {"id": "obsidian", "argv": ["obsidian"], "aliases": ["notes"], "waitMs": 20000}
   },
   "omawrite": {
     "label": "Write",
-    "hints": "Simple Markdown writing app. Click in the editor and type."
+    "hints": "Simple Markdown writing app. Click in the editor and type.",
+    "launch": {"id": "write", "argv": ["omawrite"], "aliases": ["omawrite", "text editor", "editor", "notepad"]}
   },
   "org.gnome.Nautilus": {
     "label": "Files",
-    "hints": "File manager. Double-click opens a folder or file. Do not move, rename or delete files unless the goal says so."
+    "hints": "File manager. Double-click opens a folder or file. Do not move, rename or delete files unless the goal says so.",
+    "launch": {"id": "files", "argv": ["nautilus", "--new-window"], "aliases": ["nautilus", "file manager", "folder"]}
   },
   "org.gnome.Papers": {
     "label": "Document Viewer",
-    "hints": "PDF and document viewer, read only. Ctrl+F finds text; scroll to move through pages."
+    "hints": "PDF and document viewer, read only. Ctrl+F finds text; scroll to move through pages.",
+    "launch": {"id": "papers", "argv": ["papers"], "aliases": ["pdf", "pdf viewer", "document viewer"]}
   },
   "org.gnome.Evince": {
     "label": "Document Viewer",
-    "hints": "PDF and document viewer, read only. Ctrl+F finds text; scroll to move through pages."
+    "hints": "PDF and document viewer, read only. Ctrl+F finds text; scroll to move through pages.",
+    "launch": {"id": "evince", "argv": ["evince"]}
+  },
+  "omacalc": {
+    "label": "Calculator",
+    "hints": "A small floating calculator. Type the sum and press Enter.",
+    "launch": {"id": "calculator", "argv": ["omacalc"], "aliases": ["omacalc"]}
+  },
+  "imv": {
+    "label": "Image Viewer",
+    "hints": "Shows images. Arrow keys go to the next or previous image; q closes it.",
+    "launch": {"id": "imv", "argv": ["imv"], "aliases": ["image viewer", "pictures"]}
+  },
+  "mpv": {
+    "label": "Media Player",
+    "hints": "Plays audio and video. Space pauses, arrow keys seek, q quits.",
+    "launch": {"id": "mpv", "argv": ["mpv", "--player-operation-mode=pseudo-gui", "--"], "aliases": ["video", "music", "media player"]}
   }
 }

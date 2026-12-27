@@ -13,6 +13,8 @@ import { parseCombo, formatCombo } from '../desktop/keys.mjs';
 // wave 3 (WAVE3.md §1.3-§1.5, §2.2): open_site, wait, multi-line type; the answer on done/fail
 import { REACH_DECLS, OPEN_SITE_DECL, MAX_TYPE_CHARS_MULTI, parseOpenSite, parseWait, parseTypeText } from './reach-tools.mjs';
 import { ANSWER_PARAM, capAnswer } from './answer.mjs';
+// 2026-12-26 (owner): background commands and direct app launch, desktop profile only
+import { parseRunCommand, parseLaunchApp, COMMAND_TIMEOUT_S, COMMAND_MAX_TIMEOUT_S, MAX_LAUNCH_ARGS } from '../desktop/commands.mjs';
 
 /** Longest text `type` may enter. */
 export const MAX_TYPE_CHARS = 500;
@@ -123,6 +125,29 @@ export const WIDE_DECLS = Object.freeze([
   }, ['query', 'say']),
 ]);
 
+/**
+ * Host tools (2026-12-26, owner): offered only on the desktop profile, in Do and dry_run, when the
+ * engine has the service (toolsFor `commands`). Never declared to a kiosk brain.
+ */
+export const RUN_COMMAND_DECL = decl('run_command',
+  'Run a bash command in the background (no window, no terminal) and get its output and exit code. '
+    + 'For files, folders, conversions (pdftotext, libreoffice --headless --convert-to), look-ups and data crunching. '
+    + 'No sudo, su, pkexec or doas; never ~/.ssh, keyrings, keys or credentials.', {
+    command: { type: 'string', description: 'The bash command line. It runs with bash -lc, stdin empty, no display.' },
+    cwd: { type: 'string', description: 'Folder to run in, absolute or ~/...; default the home folder.' },
+    timeout_s: { type: 'integer', description: `Seconds before it is stopped, 1 to ${COMMAND_MAX_TIMEOUT_S}; default ${COMMAND_TIMEOUT_S}.` },
+    say: SAY,
+  }, ['command', 'say']);
+/** `apps`: the launchable ids (desktop/commands loadLaunchApps), named in the description. */
+export const launchAppDecl = (apps = []) => decl('launch_app',
+  `Open an app directly (much faster than menus). Apps: ${apps.map((a) => a.id).join(', ') || 'none'}.`, {
+    app: { type: 'string', description: 'App id from the list.' },
+    args: { type: 'array', items: { type: 'string' }, description: `Up to ${MAX_LAUNCH_ARGS} files, folders or addresses to open with it.` },
+    say: SAY,
+  }, ['app', 'say']);
+/** Host tool names (never an adapter or MCP name). */
+export const HOST_TOOLS = Object.freeze(['run_command', 'launch_app']);
+
 /** The desktop route's click: by mark number, with the declared effect (WAVE1 §3.1, §4.2). */
 export const DESKTOP_CLICK = decl('click', 'Click one numbered control [n] of the app.', {
   i: { type: 'integer', description: 'Control number [n] from the list.' }, effect: EFFECT, cite: CITE, say: SAY,
@@ -164,30 +189,36 @@ export const guideOpensSites = ({ route = 'dom', open = false, profile = 'kiosk'
  * pixel tools (the current observation has a screenshot), `look` lets the brain ask for one (the
  * brain may see pixels), `windows` offers focus_window (presenter / full_desktop), `lookup` the
  * knowledge base, `extra` adapter and MCP declarations (owner allowlisted; never one of our names).
+ * 2026-12-26: `commands` (the engine has the host service) offers run_command, and launch_app when
+ * `apps` lists any, on the desktop profile only, in Do and dry_run, on either route.
  * @param {string} mode  guide | do | dry_run
- * @param {{erp?:boolean, route?:string, images?:boolean, look?:boolean, windows?:boolean, lookup?:boolean, extra?:object[]}} [scope]
+ * @param {{erp?:boolean, route?:string, images?:boolean, look?:boolean, windows?:boolean, lookup?:boolean, extra?:object[],
+ *   commands?:boolean, apps?:{id:string}[]}} [scope]
  *   `erp` defaults to false: offered only when said
  */
-export function toolsFor(mode, { erp = false, route = 'dom', images = false, look = images, windows = false, lookup = false, extra = [], open = false, profile = 'kiosk' } = {}) {
+export function toolsFor(mode, { erp = false, route = 'dom', images = false, look = images, windows = false, lookup = false, extra = [], open = false, profile = 'kiosk', commands = false, apps = [] } = {}) {
   const wide = (names) => WIDE_DECLS.filter((d) => names.includes(d.name));
   const knowledge = lookup ? wide(['lookup']) : [];
   if (mode === 'guide') {
     const reach = guideOpensSites({ route, open, profile }) ? [OPEN_SITE_DECL] : [];
     return [...TOOL_DECLS.filter((d) => GUIDE_TOOLS.includes(d.name)), ...reach, ...knowledge];
   }
-  const extras = (Array.isArray(extra) ? extra : []).filter((d) => d && EXTRA_NAME_RE.test(d.name) && !TOOL_NAMES.includes(d.name));
+  const extras = (Array.isArray(extra) ? extra : []).filter((d) => d && EXTRA_NAME_RE.test(d.name) && !TOOL_NAMES.includes(d.name) && !HOST_TOOLS.includes(d.name));
   const win = windows ? wide(['focus_window']) : [];
+  // 2026-12-26: a desktop's own person gets background commands and direct launch; a kiosk never
+  const host = profile === 'desktop' && commands === true
+    ? [RUN_COMMAND_DECL, ...(Array.isArray(apps) && apps.length ? [launchAppDecl(apps)] : [])] : [];
   if (route === 'desktop') {
     // Native apps: marks from AT-SPI (click by number), pixels when a screenshot may be sent, keys and text always.
     const pix = [...(images ? PIXEL_TOOLS : []), ...(look ? ['look'] : [])];
     const base = TOOL_DECLS.filter((d) => DESKTOP_DOM_TOOLS.includes(d.name)).map((d) => (d.name === 'click' ? DESKTOP_CLICK : d));
-    return [...base, ...wide([...pix, ...BLIND_INPUT_TOOLS]), ...win, ...knowledge, ...extras];
+    return [...base, ...wide([...pix, ...BLIND_INPUT_TOOLS]), ...win, ...host, ...knowledge, ...extras];
   }
   // Open mode (decisions.md 2026-12-23 12:35): open_site takes any public address or a search
   const dom = TOOL_DECLS.filter((d) => d.name !== 'erp_read' || erp === true).map((d) => (open === true && d.name === 'open_site' ? OPEN_SITE_DECL : d));
   // Chrome: the DOM tools as today; pixel tools join when a screenshot may be sent (canvas apps, whiteboards).
   const pix = wide([...(images ? [...PIXEL_TOOLS, ...BLIND_INPUT_TOOLS] : []), ...(look ? ['look'] : [])]);
-  return [...dom, ...pix, ...win, ...knowledge, ...extras];
+  return [...dom, ...pix, ...win, ...host, ...knowledge, ...extras];
 }
 
 /**
@@ -302,8 +333,9 @@ function erpRead(a) {
  */
 export function toAction(call, { extraNames = null, allowedSites = null, open = false } = {}) {
   try {
-    const extra = !!call && !TOOL_NAMES.includes(call.name) && !!extraNames?.has?.(call.name) && EXTRA_NAME_RE.test(call.name);
-    if (!call || (!TOOL_NAMES.includes(call.name) && !extra)) bad(`unknown tool ${safeText(call?.name, 30) || '(none)'}`);
+    const ours = !!call && (TOOL_NAMES.includes(call.name) || HOST_TOOLS.includes(call.name));
+    const extra = !!call && !ours && !!extraNames?.has?.(call.name) && EXTRA_NAME_RE.test(call.name);
+    if (!call || (!ours && !extra)) bad(`unknown tool ${safeText(call?.name, 30) || '(none)'}`);
     const a = isObj(call.args) ? call.args : {};
     const say = capSay(a.say);
     if (extra) {
@@ -348,6 +380,16 @@ export function toAction(call, { extraNames = null, allowedSites = null, open = 
         const amount = a.amount === undefined ? 3 : a.amount;
         if (!Number.isInteger(amount) || amount < 1 || amount > 10) bad('amount must be 1 to 10');
         return { action: { ...base, x: coord(a.x, 'x'), y: coord(a.y, 'y'), dir: a.dir, amount, effect: effectOf(a.effect, { optional: true }) } };
+      }
+      case 'run_command': {
+        const r = parseRunCommand(a);
+        if (r.error) bad(r.error);
+        return { action: { ...base, command: r.command, ...(r.cwd ? { cwd: r.cwd } : {}), timeoutS: r.timeoutS } };
+      }
+      case 'launch_app': {
+        const r = parseLaunchApp(a);
+        if (r.error) bad(r.error);
+        return { action: { ...base, app: r.app, args: r.args } };
       }
       case 'look':
         return { action: base };

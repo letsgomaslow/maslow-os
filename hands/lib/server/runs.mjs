@@ -27,7 +27,7 @@ import { assess as defaultAssess } from '../risk/policy.mjs';
 import { originAllowed, providerFor, wideSettings } from '../settings.mjs';
 import { budgetsFor, isWider, effectiveAccess, isErpTarget } from '../access/modes.mjs';
 import { appIdOf, grantCard } from '../access/grants.mjs';
-import { desktopStepLine } from '../access/audit.mjs';
+import { desktopStepLine, hostStepLine } from '../access/audit.mjs';
 import { imagesAllowed } from '../perceive/policy.mjs';
 import { CROP_PROMPT } from '../perceive/crop-check.mjs';
 import { appendStep as defaultAppendStep } from '../log.mjs';
@@ -234,6 +234,8 @@ const words = (s) => String(s ?? '').trim().split(/\s+/).filter(Boolean).length;
  * @property {(peer:object|null, role:'voice'|'cli'|'hub') => boolean} [peerIs]  server/peers.mjs (R2#12);
  *   without it no `by:"voice"` or `by:"cli"` request is accepted
  * @property {Function} [assess]  risk.assess
+ * @property {{run:Function, launch:Function, apps:() => object[]}} [commands]  desktop/commands createHostTools
+ *   (2026-12-26): run_command and launch_app for desktop-profile runs only
  * @property {Function} [instant]  instant.match
  * @property {Function} [runLoop]
  * @property {Function} [appendActivity]  default: log.appendActivity into `env`'s state dir
@@ -1095,6 +1097,16 @@ export class RunManager {
     }
   }
 
+  /** One activity line per run_command / launch_app (access/audit hostStepLine): never the output. */
+  #auditHost(run, action, result, assessment = { level: 'auto' }) {
+    try {
+      const line = hostStepLine({ run: run.id, n: run.step, action, result, assessment });
+      (this.d.appendAudit ?? ((e) => defaultAppendStep(e, { env: this.d.env })))(line);
+    } catch (e) {
+      this.d.log?.info?.('audit write failed', { error: e });
+    }
+  }
+
   #loopDeps(run, provider) {
     const b = run.browser;
     const settingsNow = () => {
@@ -1198,6 +1210,9 @@ export class RunManager {
           granted: ctx.granted === true, origin: run.pinnedOrigin ?? snapshot?.origin ?? '',
         });
       }
+      // 2026-12-26: a refused command (kiosk, sudo, a secret path) gets its activity line here; one
+      // that ran gets it from runCommand / launchApp with its exit code and duration
+      if (a.level !== 'auto' && (action.kind === 'run_command' || action.kind === 'launch_app')) this.#auditHost(run, action, null, a);
       // WAVE2 §3.3 (review wave 2 #10): a step a business rule refused never reaches act, so its
       // activity line (with `rule`) is written here, once per step and rule.
       if (a.level === 'block' && a.rule?.id && run.mode !== 'guide') {
@@ -1358,6 +1373,16 @@ export class RunManager {
     };
 
     const w0 = wideSettings(this.d.loadSettings().settings);
+    // 2026-12-26: run_command / launch_app only for a desktop-profile run outside Guide (never a kiosk)
+    const host = this.d.commands ?? null;
+    const hostOk = !!host && run.profile === 'desktop' && run.mode !== 'guide';
+    const hostApps = () => {
+      try {
+        return hostOk ? host.apps() ?? [] : [];
+      } catch {
+        return [];
+      }
+    };
     return {
       provider: brain,
       observe,
@@ -1376,6 +1401,8 @@ export class RunManager {
           windows: b.windowsAvailable === true,
           lookup: !!run.kb,
           extra: run.mode === 'guide' ? [] : [...(b.toolDecls?.() ?? []), ...(run.mcp?.decls?.() ?? [])],
+          commands: hostOk,
+          apps: hostApps(),
         };
       },
       labelFor: b.labelAt ? (action, snap) => b.labelAt(action, snap, {
@@ -1457,6 +1484,19 @@ export class RunManager {
       providerWait: () => {
         if (this.run === run && !run.finished) this.#setUi({ step: { n: run.step ?? 0, say: GROQ_WAIT_SAY } });
       },
+      // 2026-12-26 (owner): background commands and direct app launch, desktop profile only
+      ...(hostOk ? {
+        runCommand: async (req) => {
+          const r = await host.run(req, { signal: run.ac.signal });
+          this.#auditHost(run, { kind: 'run_command', ...req }, r);
+          return r;
+        },
+        launchApp: async (req) => {
+          const r = await host.launch(req, { signal: run.ac.signal });
+          this.#auditHost(run, { kind: 'launch_app', ...req }, r);
+          return r;
+        },
+      } : {}),
     };
   }
 

@@ -294,7 +294,8 @@ export function scopedCommand(file, args, env, baseEnv, { systemdRun = '/usr/bin
   return {
     file: systemdRun,
     args: [
-      '--user', '--scope', '--quiet', '--collect',
+      // systemd would otherwise expand $VAR / ${VAR} in the CLI's arguments (2026-12-26 review N6)
+      '--user', '--scope', '--quiet', '--collect', '--expand-environment=no',
       '-p', `MemoryHigh=${BRAIN_SCOPE.memoryHigh}`, '-p', `MemoryMax=${BRAIN_SCOPE.memoryMax}`, '-p', `CPUWeight=${BRAIN_SCOPE.cpuWeight}`,
       '--', envBin, '-u', 'XDG_RUNTIME_DIR', '-u', 'DBUS_SESSION_BUS_ADDRESS', file, ...args,
     ],
