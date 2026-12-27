@@ -150,8 +150,11 @@ class RealMapTests(unittest.TestCase):
 
     def test_shared(self):
         for p in ["LICENSE", "shell/plugins/menu/Menu.qml", "default/omarchy/omarchy-menu.jsonc",
-                  "install/hardware/all.sh", "manual/01-welcome.md"]:
+                  "install/user/all.sh", "manual/01-welcome.md"]:
             self.assertEqual(u.classify_path(p, self.rules), "shared", p)
+        # Maslow patched these hardware installers, but install/hardware/** is risky, which wins.
+        for p in ["install/hardware/all.sh", "install/hardware/fix-bcm43xx.sh"]:
+            self.assertEqual(u.classify_path(p, self.rules), "risky", p)
 
 
 # Every one of these is a boot, login or disk-unlock path that upstream actually
@@ -203,6 +206,26 @@ KNOWN_BOOT_PATHS = [
     "install/config/lockscreen-pam.sh", "default/systemd/system-sleep/fprintd-resume",
     "default/polkit/org.omarchy.pkg-add-curated.policy", "shell/plugins/polkit/PolkitAgent.qml",
     "install/hardware/intel/sof-firmware.sh",
+    # R1 from the third review: found by searching upstream-classed file contents.
+    "bin/omarchy-drive-password", "bin/omarchy-drive-unlock", "bin/omarchy-system-login",
+    "bin/omarchy-system-login-recover", "bin/omarchy-apply-lock", "install/config/increase-lockout-limit.sh",
+    "bin/omarchy-sudo-passwordless", "etc/tmpfiles.d/omarchy-nopasswd-sudo.conf",
+    "bin/omarchy-provision-hardware", "install/provisioning/omarchy-provision-hardware.service",
+    "bin/omarchy-apply-gpu-memory", "bin/omarchy-apply-hardware", "install/helpers/image-target.sh",
+    "bin/omarchy-upgrade-to-quattro", "bin/omarchy-version-channel", "bin/omarchy-channel-current",
+    "bin/omarchy-version-pkgs", "shell/plugins/services/system-update/Service.qml",
+    "shell/plugins/services/system-update/BarWidget.qml", "shell/plugins/lock/Service.qml",
+    "shell/plugins/lock/LockView.qml", "install/hardware/nvidia.sh", "install/hardware/n1x.sh",
+    "install/hardware/lenovo/ideapad-slim-5x.sh", "install/hardware/lenovo/yoga-slim7x.sh",
+    "install/hardware/microsoft/surface-pro-11.sh", "install/hardware/microsoft/surface-pro-12th-edition.sh",
+    "install/hardware/asus/vivobook-s14.sh", "install/hardware/samsung/galaxy-book4-edge-14.sh",
+    "install/hardware/apple/fix-t2.sh", "install/hardware/apple/fix-spi-keyboard.sh",
+    "install/hardware/radxa/orion.sh", "install/hardware/some-new-vendor/new-laptop.sh",
+    "bin/omarchy-dev-link", "bin/omarchy-dns", "bin/omarchy-locale-generate",
+    "bin/omarchy-install-chromium-claude", "bin/omarchy-theme-set-browser-policy",
+    "bin/omarchy-lifecycle-dispatch", "bin/omarchy-reinstall-configs", "default/settings-runtime-profile",
+    "bin/omarchy-hw-platform", "bin/omarchy-system-tiny", "bin/omarchy-system-sleep-brcmfmac",
+    ".circleci/config.yml",
 ]
 
 
@@ -230,6 +253,80 @@ class BootPathTests(unittest.TestCase):
         rules = u.parse_paths_map("```maslow-paths\nrisky default/boot/**\n```\n")
         got = u.boot_like_upstream(["default/boot/a", "bin/omarchy-kernel", "bin/omarchy-theme-set"], rules)
         self.assertEqual(got, ["bin/omarchy-kernel"])
+        reviewed = [("bin/omarchy-kernel", u.glob_to_regex("bin/omarchy-kernel"))]
+        self.assertEqual(u.boot_like_upstream(["bin/omarchy-kernel"], rules, reviewed), [])
+
+    def test_maslow_owned_hardware_fix_is_still_never_auto_merged(self):
+        # install/hardware/** is risky; precedence keeps risky over owned, which
+        # gates the same way (never auto-merged, listed in the promotion PR).
+        p = "install/hardware/apple/fix-macbookpro10-1-pstate.sh"
+        self.assertEqual(u.classify_path(p, self.rules), "risky")
+
+
+class MapAllowTests(unittest.TestCase):
+    TEXT = MAP + """
+```maslow-map-allow
+stale     etc/kernel/**   # guard
+reviewed  manual/**
+```
+"""
+
+    def test_parse_allow_block(self):
+        allow = u.parse_map_allow(self.TEXT)
+        self.assertEqual(allow["stale"], {"etc/kernel/**"})
+        self.assertEqual([g for g, _ in allow["reviewed"]], ["manual/**"])
+        self.assertEqual(u.parse_map_allow(MAP), {"stale": set(), "reviewed": []})
+        with self.assertRaises(u.SyncError):
+            u.parse_map_allow("```maslow-map-allow\nowned x\n```\n")
+
+    def test_stale_patterns_respect_the_allow_list(self):
+        rules = u.parse_paths_map("```maslow-paths\nrisky etc/kernel/**\nrisky migrations/**\n```\n")
+        problems, notes = u.stale_patterns(rules, {"README.md"}, {"etc/kernel/**"})
+        self.assertEqual(problems, ["matches nothing: risky migrations/**"])
+        problems, notes = u.stale_patterns(rules, {"etc/kernel/cmdline", "migrations/1.sh"}, {"etc/kernel/**", "gone/**"})
+        self.assertEqual(problems, [])
+        self.assertEqual(len(notes), 2)  # an allow entry no longer needed, and one not in the map
+
+    def test_content_flagged_skips_classified_and_reviewed_files(self):
+        rules = u.parse_paths_map(MAP)
+        reviewed = u.parse_map_allow(self.TEXT)["reviewed"]
+        hits = {"bin/omarchy-drive-password": "luks", "manual/en/x.md": "limine",
+                "migrations/1.sh": "mkinitcpio", "bin/maslow": "sudoers"}
+        self.assertEqual(u.content_flagged(hits, rules, reviewed), {"bin/omarchy-drive-password": "luks"})
+
+    def test_content_hits_reads_git(self):
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            g("init", "-q", "-b", "quattro")
+            os.makedirs(os.path.join(d, "bin"))
+            for name, text in (("bin/a", "cryptsetup luksOpen\n"), ("bin/b", "echo hi\n"), ("bin/c:d", "see /ETC/PACMAN.conf\n")):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            g("add", "-A")
+            g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                hits = u.content_hits("quattro")
+            finally:
+                os.chdir(old)
+        self.assertEqual(hits, {"bin/a": "cryptsetup", "bin/c:d": "/etc/pacman"})
+
+    def test_real_map_passes_its_own_content_report_on_upstream(self):
+        if subprocess.run(["git", "-C", ROOT, "rev-parse", "-q", "--verify", "upstream/quattro^{commit}"],
+                          capture_output=True).returncode:
+            self.skipTest("no upstream/quattro ref here (CI fetches it and runs check-map --strict)")
+        with open(os.path.join(ROOT, "DOWNSTREAM.md"), encoding="utf-8") as f:
+            text = f.read()
+        rules, allow = u.parse_paths_map(text), u.parse_map_allow(text)
+        old = os.getcwd()
+        os.chdir(ROOT)
+        try:
+            hits = u.content_hits("upstream/quattro")
+        finally:
+            os.chdir(old)
+        self.assertEqual(u.content_flagged(hits, rules, allow["reviewed"]), {})
 
 
 class RiskTests(unittest.TestCase):
@@ -511,7 +608,6 @@ class GitTests(unittest.TestCase):
         class Args:
             dry_run = True
             origin_remote = "origin"
-            dispatch_ci = ""
         for bad in ("main", "maslow", "quattro", "stable"):
             with self.assertRaises(u.SyncError):
                 u.push_branch(Args, "deadbeef", bad, None)
@@ -589,7 +685,6 @@ class MergeGateTests(unittest.TestCase):
         class Args:
             dry_run = True
             origin_remote = "origin"
-            dispatch_ci = ""
         gh = FakeGH(dict(self.GOOD, autoMergeRequest={"x": 1}))
         gh.dry_run = False
         u.push_branch(Args, "deadbeef", "sync/upstream-20270104", gh, pr_number=7)
@@ -627,115 +722,253 @@ class MergeGateTests(unittest.TestCase):
         self.assertNotIn("--auto", gh.merges()[0])
 
 
+FIXTURES = os.path.join(HERE, "fixtures", "upstream-workflows")
+
+
+def real_upstream_workflows():
+    """{.github/workflows/<name>: text} of upstream's real workflow files (fixtures)."""
+    out = {}
+    for name in sorted(os.listdir(FIXTURES)):
+        if name.endswith((".yml", ".yaml")):
+            with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
+                out[f".github/workflows/{name}"] = f.read()
+    return out
+
+
+class ApiGH(FakeGH):
+    """Answers the Actions API calls check-actions makes."""
+
+    def __init__(self, permissions, workflows=None, fail=False):
+        super().__init__()
+        self.permissions, self.workflows, self.fail = permissions, workflows, fail
+
+    def api(self, path, method="GET", fields=None, write=False, check=True):
+        self.calls.append(("api", method, path))
+        if self.fail:
+            raise u.SyncError("HTTP 403")
+        if path.endswith("/actions/permissions"):
+            return json.dumps(self.permissions)
+        if "/actions/workflows" in path:
+            return json.dumps({"total_count": len(self.workflows or []), "workflows": self.workflows or []})
+        raise AssertionError(path)
+
+
 class ActionsPreconditionTests(unittest.TestCase):
-    UPSTREAM_WF = """name: Tests
-on:
-  push:
-    branches: [quattro]
-permissions:
-  contents: read
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - run: test/all
-  lock:
-    runs-on: ubuntu-latest
-    steps:
-      - name: verify
-        uses: github/gh-actions-lock@verify/v0.5.1
-"""
-    RUN_ONLY_WF = """on: push
-jobs:
-  sneaky:
-    runs-on: ubuntu-latest
-    steps:
-      - run: gh pr merge --admin
-"""
-    MASLOW_WF = """on: push
-jobs:
-  a:
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-"""
-    STRICT = {"enabled": True, "allowed_actions": "selected", "github_owned_allowed": False,
-              "verified_allowed": False, "patterns_allowed": ["actions/checkout@v4", "actions/setup-node@v4"]}
+    ENABLED = {"enabled": True, "allowed_actions": "all", "sha_pinning_required": False}
+    STRICT_ALLOWLIST = {"enabled": True, "allowed_actions": "selected"}
 
-    def test_workflow_jobs_parses_jobs_and_uses(self):
-        jobs = u.workflow_jobs(self.UPSTREAM_WF)
-        self.assertEqual(sorted(jobs), ["lock", "test"])
-        self.assertEqual(jobs["test"], ["actions/checkout@v7.0.1"])
-        self.assertEqual(u.workflow_jobs("no jobs here"), {})
+    @classmethod
+    def setUpClass(cls):
+        cls.upstream = real_upstream_workflows()
 
-    def test_allow_all_blocks_nothing(self):
-        allow = {"enabled": True, "allowed_actions": "all"}
-        problems = u.actions_precondition({".github/workflows/test.yml": self.UPSTREAM_WF}, {}, {}, allow, "letsgomaslow")
-        self.assertEqual(len(problems), 1)
-        self.assertIn("not registered", problems[0])
+    def quiet(self, fn, *a):
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            fn(*a)
+        return out.getvalue()
 
-    def test_strict_allowlist_blocks_upstream_but_not_maslow(self):
-        problems = u.actions_precondition({".github/workflows/test.yml": self.UPSTREAM_WF},
-                                          {".github/workflows/maslow.yml": self.MASLOW_WF}, {}, self.STRICT, "letsgomaslow")
-        self.assertEqual(problems, [])
+    def test_fixtures_are_the_real_upstream_files(self):
+        self.assertIn(".github/workflows/visual-evidence.yml", self.upstream)
+        self.assertIn(".github/workflows/test.yml", self.upstream)
+        # visual-evidence.yml is the file no allowlist can block: its one job has
+        # only `run:` steps and no `uses:`.
+        self.assertNotIn("uses:", self.upstream[".github/workflows/visual-evidence.yml"])
 
-    def test_github_owned_allowed_lets_upstream_run(self):
-        allow = dict(self.STRICT, github_owned_allowed=True)
-        self.assertTrue(u.actions_precondition({".github/workflows/test.yml": self.UPSTREAM_WF}, {}, {}, allow, "letsgomaslow"))
+    def test_actions_disabled_for_the_repository_passes(self):
+        gh = ApiGH({"enabled": False})
+        out = self.quiet(u.check_actions, gh, self.upstream)
+        self.assertIn("disabled", out)
+        # The workflows list is not even needed.
+        self.assertEqual([c[2] for c in gh.calls], ["repos/letsgomaslow/maslow-os/actions/permissions"])
 
-    def test_a_job_with_only_run_steps_is_never_blocked_by_an_allowlist(self):
-        problems = u.actions_precondition({".github/workflows/x.yml": self.RUN_ONLY_WF}, {}, {}, self.STRICT, "letsgomaslow")
-        self.assertEqual(len(problems), 1)
+    def test_enabled_with_unregistered_upstream_workflows_fails_with_owner_steps(self):
+        gh = ApiGH(self.ENABLED, workflows=[{"path": ".github/workflows/maslow.yml", "state": "active"}])
+        with self.assertRaises(u.SyncError):
+            out = self.quiet(u.check_actions, gh, self.upstream)
+        problems = u.actions_precondition(self.upstream, {}, self.ENABLED)
+        self.assertEqual(len(problems), len(self.upstream))
+        self.assertTrue(any("visual-evidence.yml" in p for p in problems))
+        self.assertIn('"Disable actions"', u.owner_steps("letsgomaslow/maslow-os"))
+        self.assertIn("-F enabled=false", u.owner_steps("letsgomaslow/maslow-os"))
 
-    def test_disabled_workflow_passes(self):
-        allow = {"enabled": True, "allowed_actions": "all"}
-        states = {".github/workflows/x.yml": "disabled_manually"}
-        self.assertEqual(u.actions_precondition({".github/workflows/x.yml": self.RUN_ONLY_WF}, {}, states, allow, "o"), [])
-        states = {".github/workflows/x.yml": "active"}
-        self.assertIn("active", u.actions_precondition({".github/workflows/x.yml": self.RUN_ONLY_WF}, {}, states, allow, "o")[0])
+    def test_an_allowlist_alone_never_passes(self):
+        # Option A from the earlier design is gone: a selected-actions policy does
+        # not stop a job that uses no action.
+        self.assertTrue(u.actions_precondition(self.upstream, {}, self.STRICT_ALLOWLIST))
 
-    def test_allowlist_that_blocks_maslow_is_reported(self):
-        allow = dict(self.STRICT, patterns_allowed=[])
-        problems = u.actions_precondition({}, {".github/workflows/maslow.yml": self.MASLOW_WF}, {}, allow, "letsgomaslow")
-        self.assertEqual(len(problems), 2)
+    def test_every_upstream_workflow_disabled_passes(self):
+        states = [{"path": p, "state": "disabled_manually"} for p in self.upstream]
+        gh = ApiGH(self.ENABLED, workflows=states + [{"path": ".github/workflows/maslow.yml", "state": "active"}])
+        self.assertIn("are disabled", self.quiet(u.check_actions, gh, self.upstream))
 
-    def test_patterns(self):
-        allow = dict(self.STRICT, patterns_allowed=["octo/*"])
-        self.assertTrue(u.action_allowed("octo/thing@v1", allow, "o"))
-        self.assertTrue(u.action_allowed("./local", allow, "o"))
-        self.assertTrue(u.action_allowed("letsgomaslow/x@v1", allow, "letsgomaslow"))
-        self.assertFalse(u.action_allowed("actions/checkout@v7.0.1", self.STRICT, "o"))
-        self.assertFalse(u.action_allowed("x/y@v1", {"enabled": True, "allowed_actions": "local_only"}, "o"))
+    def test_one_active_upstream_workflow_fails(self):
+        states = [{"path": p, "state": "disabled_manually"} for p in self.upstream]
+        states[-1]["state"] = "active"
+        gh = ApiGH(self.ENABLED, workflows=states)
+        with self.assertRaises(u.SyncError):
+            self.quiet(u.check_actions, gh, self.upstream)
 
-    def test_real_maslow_workflows_pass_the_recommended_allowlist(self):
-        wf = os.path.join(ROOT, ".github", "workflows")
-        maslow = {}
-        for name in u.MASLOW_WORKFLOWS:
-            with open(os.path.join(wf, name), encoding="utf-8") as f:
-                maslow[f".github/workflows/{name}"] = f.read()
-        allow = dict(self.STRICT, patterns_allowed=u.maslow_action_patterns(maslow))
-        self.assertEqual(u.actions_precondition({".github/workflows/test.yml": self.UPSTREAM_WF},
-                                                maslow, {}, allow, "letsgomaslow"), [])
+    def test_unreadable_settings_fail_closed(self):
+        with self.assertRaises(u.SyncError) as e:
+            u.check_actions(ApiGH(self.ENABLED, fail=True), self.upstream)
+        self.assertIn("Administration: read", str(e.exception))
+        with self.assertRaises(u.SyncError):
+            u.check_actions(ApiGH({"message": "Not Found"}), self.upstream)
+
+    def test_load_workflows_skips_maslow_files_and_missing_refs(self):
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            g("init", "-q", "-b", "quattro")
+            os.makedirs(os.path.join(d, ".github", "workflows"))
+            for name in ("maslow.yml", "visual-evidence.yml", "actions.lock"):
+                with open(os.path.join(d, ".github", "workflows", name), "w") as f:
+                    f.write("on: push\n")
+            g("add", "-A")
+            g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                got = u.load_workflows(["quattro", "no-such-ref", ""])
+            finally:
+                os.chdir(old)
+        self.assertEqual(sorted(got), [".github/workflows/visual-evidence.yml"])
+
+
+class BotTokenTests(unittest.TestCase):
+    def test_pat_becomes_gh_and_push_token_and_raw_secret_is_dropped(self):
+        env = {"MASLOW_SYNC_TOKEN": "pat", "OTHER": "x"}
+        self.assertEqual(u.adopt_bot_token("o/r", env), "MASLOW_SYNC_TOKEN")
+        self.assertEqual(env, {"GH_TOKEN": "pat", "MASLOW_PUSH_TOKEN": "pat", "OTHER": "x"})
+
+    def test_app_is_preferred_and_key_is_dropped(self):
+        env = {"MASLOW_SYNC_TOKEN": "pat", "MASLOW_SYNC_APP_ID": "1", "MASLOW_SYNC_APP_KEY": "k"}
+        seen = []
+        src = u.adopt_bot_token("o/r", env, mint=lambda *a: seen.append(a) or "inst")
+        self.assertEqual(src, "GitHub App")
+        self.assertEqual(seen, [("1", "k", "o/r")])
+        self.assertEqual(env["GH_TOKEN"], "inst")
+        self.assertNotIn("MASLOW_SYNC_APP_KEY", env)
+        self.assertNotIn("MASLOW_SYNC_TOKEN", env)
+
+    def test_nothing_set(self):
+        env = {}
+        self.assertEqual(u.adopt_bot_token("o/r", env), "none")
+        self.assertEqual(env, {})
+
+    def test_mint_app_token_flow_limits_the_token_to_the_repo(self):
+        calls = []
+
+        def request(method, path, bearer, body=None):
+            calls.append((method, path, body))
+            return {"id": 42} if method == "GET" else {"token": "ghs_x"}
+        orig = u.app_jwt
+        u.app_jwt = lambda *a: "jwt"
+        try:
+            self.assertEqual(u.mint_app_token("1", "key", "letsgomaslow/maslow-os", request), "ghs_x")
+        finally:
+            u.app_jwt = orig
+        self.assertEqual(calls, [("GET", "repos/letsgomaslow/maslow-os/installation", None),
+                                 ("POST", "app/installations/42/access_tokens", {"repositories": ["maslow-os"]})])
+
+    @unittest.skipIf(subprocess.run(["sh", "-c", "command -v openssl"], capture_output=True).returncode,
+                     "openssl not installed")
+    def test_app_jwt_is_a_valid_rs256_signature(self):
+        import base64
+        with tempfile.TemporaryDirectory() as d:
+            key, pub, sig, data = (os.path.join(d, n) for n in ("k.pem", "p.pem", "s", "d"))
+            subprocess.run(["openssl", "genrsa", "-out", key, "2048"], check=True, capture_output=True)
+            subprocess.run(["openssl", "rsa", "-in", key, "-pubout", "-out", pub], check=True, capture_output=True)
+            with open(key) as f:
+                pem = f.read()
+            for given in (pem, base64.b64encode(pem.encode()).decode()):
+                jwt = u.app_jwt("123", given, now=1000)
+                header, claims, signature = jwt.split(".")
+                pad = lambda x: x + "=" * (-len(x) % 4)  # noqa: E731
+                self.assertEqual(json.loads(base64.urlsafe_b64decode(pad(claims))),
+                                 {"iat": 940, "exp": 1540, "iss": "123"})
+                with open(sig, "wb") as f:
+                    f.write(base64.urlsafe_b64decode(pad(signature)))
+                with open(data, "wb") as f:
+                    f.write(f"{header}.{claims}".encode())
+                ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", sig, data],
+                                    capture_output=True)
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+        with self.assertRaises(u.SyncError):
+            u.app_jwt("1", "-----BEGIN nonsense-----", now=1)
+
+
+class CircleConfigTests(unittest.TestCase):
+    """Cheap structural checks of .circleci/config.yml without a YAML library."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, ".circleci", "config.yml"), encoding="utf-8") as f:
+            cls.text = f.read()
+
+    def test_only_the_sync_job_uses_the_context(self):
+        self.assertEqual(self.text.count("context:"), 1)
+        self.assertIn("context: maslow-upstream-sync", self.text)
+
+    def test_sync_workflow_runs_only_on_main_with_a_task(self):
+        block = self.text.split("  upstream-sync:\n    when:", 1)[1]
+        self.assertIn("equal: [main, << pipeline.git.branch >>]", block)
+        self.assertIn("equal: [none, << pipeline.parameters.upstream_task >>]", block)
+
+    def test_token_is_never_echoed_or_put_in_git_config(self):
+        for bad in ("echo $MASLOW_SYNC_TOKEN", "echo \"$MASLOW_SYNC_TOKEN", "set -x", "git config --global",
+                    "x-access-token:$", "${MASLOW_SYNC_TOKEN}@"):
+            self.assertNotIn(bad, self.text)
+
+
+class EvaluateTimingTests(unittest.TestCase):
+    def test_ci_settled_by_commit_age(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, GIT_COMMITTER_DATE="@1000000 +0000", GIT_AUTHOR_DATE="@1000000 +0000")
+            subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                            "--allow-empty", "-m", "x"], check=True, env=env)
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                self.assertFalse(u.ci_settled("HEAD", 120, now=1000000 + 119 * 60))
+                self.assertTrue(u.ci_settled("HEAD", 120, now=1000000 + 120 * 60))
+            finally:
+                os.chdir(old)
+
+    def test_mirror_does_nothing_unless_its_mode_allows(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(u.main(["mirror", "--mode", "off"]), 0)
+        self.assertIn("nothing to do", out.getvalue())
 
 
 class MiscTests(unittest.TestCase):
     def test_md_code_escapes(self):
         self.assertEqual(u.md_code("a`b\nc"), "`a'b c`")
 
-    def test_push_env_keeps_token_off_argv(self):
+    def test_push_env_keeps_token_off_argv_and_scoped_to_the_remote(self):
         old = os.environ.get("MASLOW_PUSH_TOKEN")
         os.environ["MASLOW_PUSH_TOKEN"] = "tok"
+        orig = u.git
         try:
-            env = u.push_env()
+            u.git = lambda *a, **k: "https://github.com/letsgomaslow/maslow-os.git"
+            env = u.push_env("origin")
+            u.git = lambda *a, **k: "git@github.com:letsgomaslow/maslow-os.git"
+            with self.assertRaises(u.SyncError):
+                u.push_env("origin")
         finally:
+            u.git = orig
             if old is None:
                 os.environ.pop("MASLOW_PUSH_TOKEN")
             else:
                 os.environ["MASLOW_PUSH_TOKEN"] = old
-        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/.extraheader")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/letsgomaslow/maslow-os.git.extraheader")
         self.assertIn("AUTHORIZATION: basic ", env["GIT_CONFIG_VALUE_0"])
         self.assertNotIn("tok", env["GIT_CONFIG_VALUE_0"])
+        self.assertIsNone(u.push_env("origin") if "MASLOW_PUSH_TOKEN" not in os.environ else None)
 
 
 if __name__ == "__main__":

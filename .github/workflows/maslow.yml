@@ -1,3 +1,6 @@
+# Inert: GitHub-hosted runners are not available to the letsgomaslow org, and
+# GitHub Actions should be disabled for this repository (docs/upstream-sync-automation.md).
+# CI runs on CircleCI from .circleci/config.yml; this file is kept in step with it.
 name: Maslow OS downstream checks
 
 on:
@@ -6,8 +9,6 @@ on:
   # Sync PRs target maslow; the owner's maslow -> main PR targets main.
   pull_request:
     branches: [main, maslow]
-  # Lets the upstream sync workflow start these checks on a sync/upstream-*
-  # branch when it pushes with the built-in token (which starts no workflows).
   workflow_dispatch:
 
 permissions:
@@ -20,8 +21,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unit-test the upstream sync classifier and decision logic
         run: python3 -m unittest discover -s .github/scripts -v
-      - name: Check the DOWNSTREAM.md paths map parses
-        run: python3 .github/scripts/upstream_sync.py check-map
+      - name: Fetch upstream Omarchy quattro (read-only, public)
+        run: git fetch --no-tags --depth 1 https://github.com/omacom/omarchy.git +refs/heads/quattro:refs/remotes/upstream/quattro
+      - name: Check the paths map against upstream (names and content, strict)
+        run: python3 .github/scripts/upstream_sync.py check-map --upstream upstream/quattro --boot-report --content-report --strict
 
   brand:
     runs-on: ubuntu-latest
