@@ -1,6 +1,7 @@
 # CircleCI mirror of .github/workflows/maslow.yml (GitHub-hosted runners are
 # not available to the letsgomaslow org). Keep the brand and source jobs in
-# step with that workflow; the hands job is CircleCI-only (Hands needs Node 26).
+# step with that workflow (source runs in Arch here, see below); the hands job
+# is CircleCI-only (Hands needs Node 26).
 # No secrets, contexts, deploys or publishing.
 version: 2.1
 
@@ -15,51 +16,79 @@ jobs:
           name: Validate Maslow OS brand and assets
           command: ./test/maslow-brand
 
+  # The source suite targets Maslow OS (Arch), so it runs in the pinned Arch
+  # image maslow-hub's CI uses rather than Ubuntu: gawk, ImageMagick 7
+  # `magick`, Lua, Node and Python 3.14 as Maslow OS ships them. The checkout
+  # is root-owned (as the packaged tree is) and the tests run as an ordinary
+  # user; .circleci/arch-source.sh does that setup.
   source:
     docker:
-      - image: cimg/node:22.23.5
+      - image: archlinux:base-20261206.0.635019
     resource_class: medium
-    working_directory: /home/circleci/project
+    # Root-owned and 0755 all the way up to /, which omarchy-plymouth-set
+    # requires of a tree it publishes from.
+    working_directory: /opt/maslow-os
     environment:
-      OMARCHY_PATH: /home/circleci/project
+      OMARCHY_PKGS_PATH: /opt/fixtures/maslow-os-pkgs
+      OMARCHY_ISO_PATH: /opt/fixtures/maslow-os-iso
+      MASLOW_VOICE_PYTHON: /opt/maslow-voice-venv/bin/python
     steps:
-      - checkout
       - run:
           name: Install test tools
           command: |
-            sudo apt-get update
-            # gawk: cimg defaults awk to mawk; GitHub's runner image and Arch use gawk.
-            sudo apt-get install --yes \
-              gawk bc desktop-file-utils file fonts-jetbrains-mono imagemagick jq \
-              libxkbcommon-tools lua5.4 moreutils openssh-client procps python3 \
-              ripgrep rsync util-linux
+            # pacman's download user and sandbox (landlock, seccomp) do not
+            # work inside CircleCI's Docker executor; plain root downloads do.
+            sed -i -e 's/^DownloadUser/#DownloadUser/' \
+              -e 's/^#DisableSandboxFilesystem/DisableSandboxFilesystem/' \
+              -e 's/^#DisableSandboxSyscalls/DisableSandboxSyscalls/' /etc/pacman.conf
+            pacman -Syu --noconfirm --needed \
+              git openssh gawk bc diffutils desktop-file-utils file findutils \
+              fontconfig ttf-jetbrains-mono glib2 imagemagick iproute2 jq \
+              libxkbcommon lua moreutils nodejs procps-ng python ripgrep rsync \
+              util-linux which \
+              uv portaudio libsndfile
+      - checkout
       - run:
           name: Check out downstream package and installer fixtures
           command: |
             git clone --depth 1 --branch maslow \
-              https://github.com/letsgomaslow/maslow-os-pkgs.git /tmp/fixtures/maslow-os-pkgs
+              https://github.com/letsgomaslow/maslow-os-pkgs.git "$OMARCHY_PKGS_PATH"
             git clone --depth 1 --branch maslow \
-              https://github.com/letsgomaslow/maslow-os-iso.git /tmp/fixtures/maslow-os-iso
-      # CircleCI runs steps on a pseudo-terminal; GitHub Actions does not. Run
-      # in a new session with no controlling terminal so scripts that wait on
-      # /dev/tty (omarchy-show-result) behave as they do on GitHub.
+              https://github.com/letsgomaslow/maslow-os-iso.git "$OMARCHY_ISO_PATH"
+      - run:
+          name: Build the pinned Voice Python environment
+          # As the maslow-voice package builds its venv: Arch's python, the
+          # hash-locked voice/requirements.lock, no downloaded interpreters.
+          command: |
+            venv=${MASLOW_VOICE_PYTHON%/bin/python}
+            uv venv --clear --python /usr/bin/python "$venv"
+            UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never uv pip install \
+              --python "$MASLOW_VOICE_PYTHON" --require-hashes -r voice/requirements.lock
+            chmod -R go-w "$venv"
       - run:
           name: Run source tests with Linux Bash 5
-          command: |
-            OMARCHY_PKGS_PATH=/tmp/fixtures/maslow-os-pkgs \
-            OMARCHY_ISO_PATH=/tmp/fixtures/maslow-os-iso \
-            PATH="/home/circleci/project/bin:$PATH" \
-              setsid --wait ./test/all </dev/null
+          no_output_timeout: 20m
+          command: bash .circleci/arch-source.sh
 
+  # The Hands tests need what a container cannot give: bubblewrap with
+  # unprivileged user namespaces, and a systemd user manager for
+  # `systemd-run --user`. So they run on a CircleCI machine (a Linux VM).
   hands:
-    docker:
-      - image: cimg/node:26.14.0
+    machine:
+      image: ubuntu-2404:2026.11.1
     resource_class: medium
+    environment:
+      MISE_VERSION: v2026.10.15
+      HANDS_NODE_VERSION: 26.14.0
+      HANDS_RESULTS: /tmp/hands-results
     steps:
       - checkout
       - run:
-          name: Hands node tests, one file at a time
-          command: .circleci/hands-tests
+          name: Sandbox, user manager and Node 26 (mise)
+          command: .circleci/hands-machine-setup
+      - run:
+          name: Hands node tests, one file at a time, in the user manager
+          command: .circleci/hands-user-session
       - store_test_results:
           path: /tmp/hands-results/junit
       - store_artifacts:
