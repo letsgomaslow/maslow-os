@@ -1,0 +1,15 @@
+#!/bin/bash
+
+# omarchy:summary=Open the Maslow assistant: Hands in Hub when installed, otherwise Voice
+
+# Super + H runs this. Maslow Hands is the primary assistant once the
+# maslow-hands package and Hub are installed; Voice stays reachable from the
+# menu, Super + Shift + H and `omarchy launch voice`.
+
+set -euo pipefail
+(( $# == 0 )) || { echo "Usage: omarchy launch assistant" >&2; exit 1; }
+if omarchy-pkg-present maslow-hands && omarchy-cmd-present maslow-hubctl; then
+  omarchy-launch-hub hands
+else
+  omarchy-launch-voice start
+fi
