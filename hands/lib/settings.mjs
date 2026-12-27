@@ -88,7 +88,9 @@ export function wideSettings(s) {
       maxEdge: Number.isInteger(p.maxEdge) ? p.maxEdge : 1280,
       som: p.som !== false,
       verifyClicks: p.verifyClicks !== false,
-      subscriptionImages: p.subscriptionImages === true,
+      // E1 (2026-12-26): on by default for a desktop (the owner's plan brain sees one screenshot a
+      // step, as the evals relied on); off on a kiosk unless set. The kiosk flag makes profile kiosk.
+      subscriptionImages: typeof p.subscriptionImages === 'boolean' ? p.subscriptionImages : s?.profile === 'desktop',
       // wave 3 §1.1: 1500 kiosk, 3000 desktop unless the owner set it
       pageTextTokens: Number.isInteger(p.pageTextTokens) ? p.pageTextTokens
         : PAGE_TEXT_DEFAULTS[s?.profile === 'desktop' ? 'desktop' : 'kiosk'],

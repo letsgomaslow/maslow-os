@@ -3,11 +3,11 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, readdirSync, statSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readdirSync, statSync, existsSync, writeFileSync, symlinkSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createRouter, termsFor, termsAccepted, ownerTermsAccepted, memAvailableMb, SUBSCRIPTION_STAFF_ONLY, FALLBACK_REASONS } from '../lib/providers/router.mjs';
+import { createRouter, termsFor, termsAccepted, ownerTermsAccepted, memAvailableMb, SUBSCRIPTION_STAFF_ONLY, FALLBACK_REASONS, ownerBrainDir } from '../lib/providers/router.mjs';
 import { createProvider } from '../lib/providers/index.mjs';
 import { STAFF_IDLE_S, STAFF_MAX_S } from '../lib/protocol.mjs';
 
@@ -418,19 +418,22 @@ function ownerSetup({ settings = OWNER_SETTINGS, terms = termsLine('Rakesh', 'cl
 }
 const createProvider0 = createProvider;
 
-test('owner: a desktop boots into owner; claude-code runs with no sign-in timer, one CLI in a fresh 0700 dir', async () => {
+test('owner: a desktop boots into owner; claude-code runs with no sign-in timer, one CLI in its own persistent 0700 dir', async () => {
   const s = ownerSetup();
   await s.router.start();
   assert.equal(s.router.state().audience, 'owner');
   assert.equal(s.router.state().operator, null);
   assert.equal(s.changes.at(-1).audience, 'owner');
-  assert.equal(s.opDirs().length, 0, 'the dir is made at the first subscription run');
+  const dir = ownerBrainDir(s.env);
+  assert.equal(dir, join(s.env.MASLOW_HANDS_STATE_DIR, 'owner-brain'));
+  assert.equal(existsSync(dir), false, 'the dir is made at the first subscription run');
   const r1 = await s.router.providerForRun();
   assert.equal(r1.name, 'claude-code');
   assert.equal(r1.fallback, undefined);
-  const dirs = s.opDirs();
-  assert.equal(dirs.length, 1);
-  assert.equal(statSync(join(s.env.MASLOW_HANDS_RUNTIME_DIR, dirs[0])).mode & 0o777, 0o700);
+  assert.equal(s.opDirs().length, 0, 'never a runtime operator dir for the owner');
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(s.made[0].brain.dir, dir);
+  for (const d of ['home', 'cwd', 'config']) assert.equal(statSync(join(dir, d)).mode & 0o777, 0o700, d);
   assert.equal(s.made[0].audience, 'owner');
   assert.equal(s.made[0].subscription.profile, 'desktop', 'the CLI gets the desktop preamble');
   await r1.close();
@@ -441,16 +444,38 @@ test('owner: a desktop boots into owner; claude-code runs with no sign-in timer,
   assert.equal(s.timer.fn, null, 'no idle or 4-hour sign-out for the owner');
   assert.deepEqual(s.router.runSettings(), OWNER_SETTINGS.provider);
   assert.equal(s.router.lastFallback(), null);
-  // a restart is a new engine: the old dir goes, the next run makes a new one
+  // E1: a restart stops the CLI but keeps the dir and its sign-in, so the owner signs in once
+  writeFileSync(join(dir, 'config', 'signed-in'), 'x');
   await s.router.start();
   assert.deepEqual(s.shutAll, ['claude-sonnet-5-6']);
-  assert.equal(s.opDirs().length, 0);
+  assert.ok(existsSync(join(dir, 'config', 'signed-in')));
   (await s.router.providerForRun()).close();
-  assert.equal(s.opDirs().length, 1);
-  assert.notEqual(s.opDirs()[0], dirs[0], 'fresh per engine start');
+  assert.equal(s.made.at(-1).brain.dir, dir, 'the same dir after a restart');
   await s.router.close();
-  assert.equal(s.opDirs().length, 0);
+  assert.ok(existsSync(join(dir, 'config', 'signed-in')), 'shutdown keeps it too');
   s.cleanup();
+});
+
+test('owner: a brain dir that is a symlink or open to others is never used (the backup takes the run)', async () => {
+  for (const bad of ['symlink', 'mode']) {
+    const s = ownerSetup();
+    await s.router.start();
+    const dir = ownerBrainDir(s.env);
+    mkdirSync(s.env.MASLOW_HANDS_STATE_DIR, { recursive: true, mode: 0o700 });
+    if (bad === 'symlink') {
+      mkdirSync(join(s.root, 'elsewhere'), { mode: 0o700 });
+      symlinkSync(join(s.root, 'elsewhere'), dir);
+    } else {
+      mkdirSync(dir, { mode: 0o700 });
+      chmodSync(dir, 0o755);
+    }
+    const p = await s.router.providerForRun();
+    assert.equal(p.name, 'openrouter', bad);
+    assert.equal(p.fallback.reason, 'unavailable');
+    assert.equal(s.made.filter((m) => m.brain).length, 0, bad);
+    await p.close();
+    s.cleanup();
+  }
 });
 
 test('owner fallback: no terms, low memory or no sign-in → the backup brain takes the run and says why', async () => {
@@ -460,6 +485,9 @@ test('owner fallback: no terms, low memory or no sign-in → the backup brain ta
     [{ mem: MEM_LOW }, 'low_memory'],
     [{ checkState: 'not_signed_in' }, 'not_signed_in'],
     [{ checkState: 'usage_limit' }, 'usage_limit'],
+    // review: a sign-in check that errors (or says something unknown) also takes the backup
+    [{ checkState: 'error' }, 'unavailable'],
+    [{ checkState: 'weird' }, 'unavailable'],
   ];
   for (const [o, reason] of cases) {
     const s = ownerSetup(o);
@@ -524,25 +552,28 @@ test('owner: an API brain runs as owner with no dir; a preset\'s public slot tak
   o.cleanup();
 });
 
-test('kiosk flag: owner ends at once (CLI and dir gone), public use takes the backup or refuses as before', async () => {
+test('kiosk flag: the owner\'s CLI stops at once (its dir stays), public use takes the backup or refuses as before', async () => {
   const s = ownerSetup();
   await s.router.start();
   await (await s.router.providerForRun()).close();
-  assert.equal(s.opDirs().length, 1);
+  assert.ok(existsSync(ownerBrainDir(s.env)));
   s.prof.v = 'kiosk';
   assert.equal(s.router.state().audience, 'public');
-  for (let i = 0; i < 50 && s.opDirs().length; i++) await new Promise((r) => setTimeout(r, 5));
+  for (let i = 0; i < 50 && !s.shutAll.length; i++) await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(s.shutAll, ['claude-sonnet-5-6']);
-  assert.equal(s.opDirs().length, 0);
+  assert.ok(existsSync(ownerBrainDir(s.env)), 'the sign-in stays for the desktop; public use never reaches it');
+  assert.equal(s.router.signInEnv(), null, 'no sign-in env while the kiosk flag exists');
   const p = await s.router.providerForRun();
   assert.equal(p.name, 'openrouter');
   assert.equal(p.fallback, undefined);
   assert.equal(s.made.at(-1).audience, 'public');
   await p.close();
   assert.deepEqual(s.router.runSettings(), OWNER_SETTINGS.backupProvider);
-  // back to the desktop: owner again, a new dir at the next run
+  // back to the desktop: owner again, the same dir at the next run
   s.prof.v = 'desktop';
   assert.equal(s.router.state().audience, 'owner');
+  await (await s.router.providerForRun()).close();
+  assert.equal(s.made.at(-1).brain.dir, ownerBrainDir(s.env));
   s.cleanup();
 
   const k = ownerSetup({ settings: { ...OWNER_SETTINGS, backupProvider: undefined } });
@@ -558,7 +589,7 @@ test('owner: staff can still sign in on a desktop, and sign-out returns to owner
   await s.router.start();
   assert.equal(s.router.signInEnv(), null, 'no owner dir yet');
   assert.equal(await s.router.prepareOwner(), true);
-  const dir = join(s.env.MASLOW_HANDS_RUNTIME_DIR, s.opDirs()[0]);
+  const dir = ownerBrainDir(s.env);
   const env = s.router.signInEnv();
   assert.equal(env.env.CLAUDE_CONFIG_DIR, join(dir, 'config'));
   await (await s.router.providerForRun()).close();

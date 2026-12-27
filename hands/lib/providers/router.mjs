@@ -24,12 +24,17 @@
 //   machine's own person, signed in to nothing here. `settings.provider` may be a
 //   subscription brain then, with no STAFF_IDLE_S / STAFF_MAX_S sign-out. The gates
 //   stay: a terms acceptance for that brain in brain-terms.jsonl (anyone's: one person
-//   per desktop), MemAvailable ≥ SUBSCRIPTION_MIN_AVAIL_MB when the CLI starts, and an
-//   operator dir the router made itself, fresh per engine start (start() sweeps it).
-//   When a gate fails, or the CLI is not signed in, that run takes
-//   `settings.backupProvider` (an API brain) and the provider says so (`fallback`).
+//   per desktop), MemAvailable ≥ SUBSCRIPTION_MIN_AVAIL_MB when the CLI starts, and the
+//   owner's own brain dir. 2026-12-26 (E1): that dir is persistent, so the owner signs in once:
+//   `${stateDir}/owner-brain` (ownerBrainDir), 0700, a real directory the engine's user owns,
+//   still isolated from ~/.claude and ~/.codex (the CLI's HOME and config are inside it) and
+//   hidden from run_command's sandbox with the rest of the state dir. A dir that is a symlink,
+//   not ours or open to others is never used (that run takes the backup).
+//   When a gate fails, or the CLI is not signed in (or its sign-in check fails at all), that
+//   run takes `settings.backupProvider` (an API brain) and the provider says so (`fallback`).
 //   The profile is read live: while the kiosk flag exists the audience is public, the
-//   owner's CLI and dir are gone, and a subscription `provider` gives way to the backup.
+//   owner's CLI is stopped (its dir and sign-in stay for the desktop), and a subscription
+//   `provider` gives way to the backup.
 
 import { randomBytes, createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -38,7 +43,7 @@ import {
 } from 'node:fs/promises';
 import { PROVIDER_INFO, PROVIDERS, REQUEST_AUDIENCES, STAFF_IDLE_S, STAFF_MAX_S, SUBSCRIPTION_MIN_AVAIL_MB } from '../protocol.mjs';
 import { profileOf } from '../access/modes.mjs';
-import { runtimeDir, operatorDir, brainTermsPath } from '../paths.mjs';
+import { runtimeDir, operatorDir, brainTermsPath, stateDir } from '../paths.mjs';
 import { providerAllowed } from '../risk/floor.mjs';
 import { safeText, info as logInfo } from '../log.mjs';
 import { ProviderError } from './errors.mjs';
@@ -46,6 +51,9 @@ import { createProvider as defaultCreateProvider } from './index.mjs';
 import { operatorLayout, brainEnv, resolveBin } from './subscription.mjs';
 import { LOCAL_MIN_AVAIL_MB } from './local.mjs';
 import { createSplitProvider, splitAllowed, ERP_TIERS } from './split.mjs';
+
+/** The owner's persistent brain dir (E1, 2026-12-26): the CLI's HOME and config live under it. */
+export const ownerBrainDir = (env = process.env) => join(stateDir(env), 'owner-brain');
 
 /** Reason word on the public-use refusal of a subscription brain. */
 export const SUBSCRIPTION_STAFF_ONLY = 'SUBSCRIPTION_STAFF_ONLY';
@@ -237,7 +245,30 @@ export function createRouter({ loadSettings, deps = {} }) {
     await fs.rm(rec.dir, { recursive: true, force: true }).catch(() => {});
   }
 
-  /** The owner's CLI and dir go (kiosk flag, restart, shutdown). */
+  /**
+   * The owner's persistent dir, made 0700 the first time. Never used when it is a symlink, not a
+   * directory, not ours, or open to group or others.
+   */
+  async function makeOwnerDir() {
+    const dir = ownerBrainDir(env);
+    await fs.mkdir(stateDir(env), { recursive: true, mode: 0o700 });
+    try {
+      await fs.mkdir(dir, { mode: 0o700 });
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+    }
+    const st = await fs.lstat(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || (st.mode & 0o077) !== 0 || (uid !== undefined && st.uid !== uid)) {
+      throw new Error('owner brain dir is not private');
+    }
+    const layout = operatorLayout(dir);
+    for (const d of [layout.home, layout.cwd, layout.config, join(layout.home, 'tmp')]) {
+      await fs.mkdir(d, { recursive: true, mode: 0o700 });
+    }
+    return { dir, ino: st.ino, dev: st.dev };
+  }
+
+  /** The owner's CLI stops (kiosk flag, restart, shutdown); the dir and its sign-in stay (E1). */
   async function endOwner() {
     const rec = owner;
     owner = null;
@@ -245,7 +276,6 @@ export function createRouter({ loadSettings, deps = {} }) {
     try {
       await rec.provider?.shutdown?.();
     } catch { /* best effort */ }
-    await fs.rm(rec.dir, { recursive: true, force: true }).catch(() => {});
   }
 
   /**
@@ -396,11 +426,11 @@ export function createRouter({ loadSettings, deps = {} }) {
     }
   }
 
-  /** The owner's operator dir, made now if there is none (fresh per engine start). */
+  /** The owner's brain dir (persistent, E1), opened now if this engine has not yet. */
   async function ownerRec() {
     if (owner && (await verifyDir(owner))) return owner;
     await endOwner();
-    owner = { ...(await makeOperatorDir()), provider: null, row: null, ready: false };
+    owner = { ...(await makeOwnerDir()), provider: null, row: null, ready: false };
     return owner;
   }
 
@@ -441,8 +471,12 @@ export function createRouter({ loadSettings, deps = {} }) {
       } catch {
         st = 'error';
       }
-      if (FALLBACK_REASONS.includes(st)) return { reason: st, code: st === 'unavailable' ? 'PROVIDER_UNAVAILABLE' : 'PROVIDER' };
-      rec.ready = st === 'ready';
+      // 2026-12-26 review: anything but ready (an error, an answer we do not know) takes the backup
+      if (st !== 'ready') {
+        const reason = FALLBACK_REASONS.includes(st) ? st : 'unavailable';
+        return { reason, code: reason === 'unavailable' ? 'PROVIDER_UNAVAILABLE' : 'PROVIDER' };
+      }
+      rec.ready = true;
     }
     return { p: rec.provider };
   }

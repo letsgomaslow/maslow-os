@@ -95,6 +95,10 @@ test('settings: wave 1 keys validated, kiosk floor enforced', () => {
   assert.ok(bad({ mcpServers: [{ id: 'x', label: 'X', transport: 'http', url: 'https://mcp.example.com', enabled: true, tools: {}, token: 's' }] }).some((e) => /token: unknown key/.test(e)), 'no credentials in settings');
   assert.ok(bad({ knowledge: { enabled: 'yes' } }).some((e) => /knowledge/.test(e)));
   assert.deepEqual(wideSettings(baseSettings()).perception, { images: true, maxEdge: 1280, som: true, verifyClicks: true, subscriptionImages: false, pageTextTokens: 1500 });
+  // E1: a desktop owner's plan brain gets screenshots unless the owner turned them off
+  assert.equal(wideSettings({ ...baseSettings(), profile: 'desktop' }).perception.subscriptionImages, true);
+  assert.equal(wideSettings({ ...baseSettings(), profile: 'desktop', perception: { subscriptionImages: false } }).perception.subscriptionImages, false);
+  assert.equal(wideSettings({ ...baseSettings(), profile: 'kiosk' }).perception.subscriptionImages, false);
   assert.equal(wideSettings(baseSettings()).profile, 'kiosk');
 });
 
