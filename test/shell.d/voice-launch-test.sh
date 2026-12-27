@@ -34,7 +34,12 @@ if name == "flock":
 p = Path(os.environ["VOICE_TEST_STATE"])
 s = json.loads(p.read_text())
 s.setdefault("calls", []).append([name, *sys.argv[1:]])
-def save(): p.write_text(json.dumps(s))
+# Replace the state file whole: the concurrency cases poll it (and run mocks
+# side by side), and a truncate-then-write lets a reader see it empty.
+def save():
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(s))
+    os.replace(tmp, p)
 def done(output="", code=0):
     save()
     if output: print(output)

@@ -33,6 +33,9 @@ if ! id "$user" >/dev/null 2>&1; then
   useradd --create-home --uid 1000 "$user"
 fi
 uid=$(id -u "$user")
+# Subordinate ids, as a Maslow OS user has, for `unshare --map-auto`.
+grep -q "^$user:" /etc/subuid 2>/dev/null || usermod --add-subuids 100000-165535 "$user"
+grep -q "^$user:" /etc/subgid 2>/dev/null || usermod --add-subgids 100000-165535 "$user"
 install -d -m 0700 -o "$user" -g "$user" "/run/user/$uid"
 
 [[ -x ${MASLOW_VOICE_PYTHON:-} ]] || { echo "MASLOW_VOICE_PYTHON is not an executable python" >&2; exit 1; }

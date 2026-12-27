@@ -20,60 +20,79 @@ jobs:
   # image maslow-hub's CI uses rather than Ubuntu: gawk, ImageMagick 7
   # `magick`, Lua, Node and Python 3.14 as Maslow OS ships them. The checkout
   # is root-owned (as the packaged tree is) and the tests run as an ordinary
-  # user; .circleci/arch-source.sh does that setup.
+  # user; .circleci/arch-source.sh does that setup. The container runs on a
+  # machine (VM) so its user may create namespaces (.circleci/arch-container).
   source:
-    docker:
-      - image: archlinux:base-20261206.0.635019
+    machine:
+      image: ubuntu-2404:2026.11.1
     resource_class: medium
-    # Root-owned and 0755 all the way up to /, which omarchy-plymouth-set
-    # requires of a tree it publishes from.
-    working_directory: /opt/maslow-os
     environment:
+      ARCH_IMAGE: archlinux:base-20261206.0.635019
       OMARCHY_PKGS_PATH: /opt/fixtures/maslow-os-pkgs
       OMARCHY_ISO_PATH: /opt/fixtures/maslow-os-iso
       MASLOW_VOICE_PYTHON: /opt/maslow-voice-venv/bin/python
     steps:
+      - checkout
+      - run:
+          name: Start the Arch container
+          command: .circleci/arch-container start
       - run:
           name: Install test tools
           command: |
-            # pacman's download user and sandbox (landlock, seccomp) do not
-            # work inside CircleCI's Docker executor; plain root downloads do.
-            sed -i -e 's/^DownloadUser/#DownloadUser/' \
-              -e 's/^#DisableSandboxFilesystem/DisableSandboxFilesystem/' \
-              -e 's/^#DisableSandboxSyscalls/DisableSandboxSyscalls/' /etc/pacman.conf
-            pacman -Syu --noconfirm --needed \
-              git openssh gawk bc diffutils desktop-file-utils file findutils \
-              fontconfig ttf-jetbrains-mono glib2 imagemagick iproute2 jq \
-              libxkbcommon lua moreutils nodejs procps-ng python ripgrep rsync \
-              sudo util-linux which qt6-declarative \
-              uv portaudio libsndfile
-            # Maslow OS desktops run en_US.UTF-8; theme-install-guards-test
-            # checks the theme-name allowlist under it.
-            echo 'en_US.UTF-8 UTF-8' >/etc/locale.gen
-            locale-gen
-            locale -a
-      - checkout
+            .circleci/arch-container run '
+              # pacman 7 drops to a download user inside a sandbox; neither is
+              # needed in a throwaway CI container.
+              sed -i -e "s/^DownloadUser/#DownloadUser/" \
+                -e "s/^#DisableSandboxFilesystem/DisableSandboxFilesystem/" \
+                -e "s/^#DisableSandboxSyscalls/DisableSandboxSyscalls/" /etc/pacman.conf
+              pacman -Syu --noconfirm --needed \
+                git openssh gawk bc diffutils desktop-file-utils file findutils \
+                fontconfig ttf-jetbrains-mono glib2 imagemagick iproute2 jq \
+                libxkbcommon lua moreutils nodejs procps-ng python ripgrep rsync \
+                shadow sudo util-linux which qt6-declarative \
+                uv portaudio libsndfile
+              # Maslow OS desktops run en_US.UTF-8; theme-install-guards-test
+              # checks the theme-name allowlist under it.
+              echo "en_US.UTF-8 UTF-8" >/etc/locale.gen
+              locale-gen
+              locale -a'
+      - run:
+          name: Copy the checkout to a root-owned tree
+          # Root-owned and 0755 all the way up to /, which omarchy-plymouth-set
+          # requires of a tree it publishes from.
+          command: |
+            .circleci/arch-container run '
+              umask 022
+              install -d -m 0755 /opt/maslow-os
+              cp -a /src/. /opt/maslow-os/
+              chown -R root:root /opt/maslow-os
+              chmod -R go-w /opt/maslow-os
+              git config --global --add safe.directory /opt/maslow-os
+              git -C /opt/maslow-os log --oneline -1'
       - run:
           name: Check out downstream package and installer fixtures
           command: |
-            git clone --depth 1 --branch maslow \
-              https://github.com/letsgomaslow/maslow-os-pkgs.git "$OMARCHY_PKGS_PATH"
-            git clone --depth 1 --branch maslow \
-              https://github.com/letsgomaslow/maslow-os-iso.git "$OMARCHY_ISO_PATH"
+            .circleci/arch-container run '
+              git clone --depth 1 --branch maslow \
+                https://github.com/letsgomaslow/maslow-os-pkgs.git "$OMARCHY_PKGS_PATH"
+              git clone --depth 1 --branch maslow \
+                https://github.com/letsgomaslow/maslow-os-iso.git "$OMARCHY_ISO_PATH"'
       - run:
           name: Build the pinned Voice Python environment
           # As the maslow-voice package builds its venv: Arch's python, the
           # hash-locked voice/requirements.lock, no downloaded interpreters.
           command: |
-            venv=${MASLOW_VOICE_PYTHON%/bin/python}
-            uv venv --clear --python /usr/bin/python "$venv"
-            UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never uv pip install \
-              --python "$MASLOW_VOICE_PYTHON" --require-hashes -r voice/requirements.lock
-            chmod -R go-w "$venv"
+            .circleci/arch-container run '
+              venv=${MASLOW_VOICE_PYTHON%/bin/python}
+              uv venv --clear --python /usr/bin/python "$venv"
+              UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never uv pip install \
+                --python "$MASLOW_VOICE_PYTHON" --require-hashes \
+                -r /opt/maslow-os/voice/requirements.lock
+              chmod -R go-w "$venv"'
       - run:
           name: Run source tests with Linux Bash 5
           no_output_timeout: 20m
-          command: bash .circleci/arch-source.sh
+          command: .circleci/arch-container run 'bash /opt/maslow-os/.circleci/arch-source.sh'
 
   # The Hands tests need what a container cannot give: bubblewrap with
   # unprivileged user namespaces, and a systemd user manager for

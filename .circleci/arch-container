@@ -1,0 +1,38 @@
+#!/bin/bash
+# The source job's Arch container, run on a CircleCI machine (a Linux VM) so
+# that, as on Maslow OS, an ordinary user may create user and mount
+# namespaces: CircleCI's Docker executor applies Docker's default seccomp
+# profile, which refuses unshare(CLONE_NEWUSER), so the namespace cases
+# (Windows VM mount boundary and compose, the root-invocation guards) only
+# skipped there.
+#
+#   arch-container start   start the container (as root) with the checkout at /src
+#   arch-container run CMD run CMD in it as root, from /opt/maslow-os once copied
+set -euo pipefail
+name=maslow-arch
+image=${ARCH_IMAGE:?pin the Arch image, e.g. archlinux:base-20261206.0.635019}
+
+case ${1:-} in
+start)
+  # Ubuntu 24.04 confines unprivileged user namespaces through AppArmor;
+  # Arch does not.
+  if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+    sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+  fi
+  docker run --detach --name "$name" \
+    --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+    --tmpfs /tmp:mode=1777,exec \
+    --volume "$PWD:/src:ro" \
+    --env CI=true \
+    --env OMARCHY_PKGS_PATH --env OMARCHY_ISO_PATH --env MASLOW_VOICE_PYTHON \
+    "$image" sleep infinity
+  ;;
+run)
+  shift
+  docker exec "$name" bash -euo pipefail -c "$*"
+  ;;
+*)
+  echo "usage: arch-container start | run CMD" >&2
+  exit 2
+  ;;
+esac
