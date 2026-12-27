@@ -19,7 +19,10 @@ start)
   if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
     sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
   fi
-  docker run --detach --name "$name" \
+  # --init: a PID 1 that reaps orphans, as systemd does on Maslow OS. Under a
+  # bare `sleep` an orphaned child stays a zombie, and the tests that check a
+  # probe left no descendant running still see its pid.
+  docker run --detach --init --name "$name" \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     --tmpfs /tmp:mode=1777,exec \
     --volume "$PWD:/src:ro" \
