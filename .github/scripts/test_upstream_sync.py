@@ -966,9 +966,14 @@ class CircleConfigTests(unittest.TestCase):
         self.assertIn("equal: [none, << pipeline.parameters.upstream_task >>]", block)
 
     def test_token_is_never_echoed_or_put_in_git_config(self):
-        for bad in ("echo $MASLOW_SYNC_TOKEN", "echo \"$MASLOW_SYNC_TOKEN", "set -x", "git config --global",
+        for bad in ("echo $MASLOW_SYNC_TOKEN", "echo \"$MASLOW_SYNC_TOKEN", "set -x",
                     "x-access-token:$", "${MASLOW_SYNC_TOKEN}@"):
             self.assertNotIn(bad, self.text)
+        # Only the sync job sees the token. The source job sets safe.directory
+        # globally inside its throwaway container, which holds no secrets.
+        jobs, sync_job = self.text.split("\nworkflows:\n", 1)[0].split("\n  upstream-sync:\n", 1)
+        self.assertNotIn("git config --global", sync_job)
+        self.assertNotIn("MASLOW_SYNC_TOKEN", jobs)
 
 
 class EvaluateTimingTests(unittest.TestCase):

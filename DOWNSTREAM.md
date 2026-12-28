@@ -209,6 +209,8 @@ risky   bin/omarchy-luks-*
 risky   bin/omarchy-hibernation-*
 risky   bin/omarchy-security-*
 risky   bin/omarchy-setup-security-*
+# Theme tool: writes the login splash and credentials to the boot partition
+risky   cmd/omarchy-theme/**
 risky   bin/omarchy-hw-tpm2
 risky   bin/omarchy-system-factory-reset
 risky   bin/omarchy-provision-hardware
@@ -454,6 +456,7 @@ reviewed  default/i18n/**
 reviewed  agents/skills/*.md
 reviewed  default/agents/skills/omarchy/*.md
 reviewed  icons/**
+reviewed  themes/*/icons/*.svg
 reviewed  .greptile/**
 # Tests run in CI only, never on an installed machine
 reviewed  test/**
