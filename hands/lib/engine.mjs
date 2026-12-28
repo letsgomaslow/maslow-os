@@ -54,8 +54,10 @@ import { createAtspi } from './desktop/atspi.mjs';
 import { openKb, ensureKbIndex } from './knowledge/kb.mjs';
 // 2026-12-26 (owner): preference memory, read before an app is chosen (desktop profile runs)
 import { createPreferences, PrefError } from './memory/preferences.mjs';
+import { memoryBackend, kbFileOf } from './memory/backend.mjs';
 import { loadDesktopApps, hintsFor } from './knowledge/hints.mjs';
 import { createMcpRegistry, serversFor } from './mcpc/registry.mjs';
+import { connectState } from './connect/connect.mjs';
 import { createExcalidrawAdapter } from './adapters/excalidraw.mjs';
 // wave 3 (design/WAVE3.md §1.3, §1.5): follow a new tab the gate allows
 import { createTabFollower } from './cdp/follow.mjs';
@@ -1093,24 +1095,19 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       erpHosts,
     },
   });
-  const kbFile = join(env.MASLOW_HANDS_STATE_DIR || join(env.XDG_STATE_HOME || join(env.HOME ?? '', '.local/state'), 'maslow-hands'), 'kb.sqlite');
-  const knowledge = deps.knowledge ?? {
-    open: () => {
-      try {
-        return openKb({ path: kbFile });
-      } catch {
-        return null; // KB_MISSING / KB_BAD: no knowledge base
-      }
-    },
-    // 2026-12-26: a missing index is built once in the background (niced child), never in a run
-    ensure: () => (deps.kbBuild ?? ensureKbIndex)({ env, path: kbFile, log }),
-  };
-  const preferences = deps.preferences !== undefined ? deps.preferences : createPreferences({ env, clock });
+  // connections v1: knowledge and preferences through one swappable backend (memory/backend.mjs);
+  // `local` (kb.sqlite and preferences.json) is the only one, as before
+  const memoryStore = deps.knowledge && deps.preferences !== undefined ? null
+    : memoryBackend({ env, clock, log, path: kbFileOf(env), openKb, ensureKbIndex: deps.kbBuild ?? ensureKbIndex, createPreferences });
+  const knowledge = deps.knowledge ?? memoryStore.knowledge;
+  const preferences = deps.preferences !== undefined ? deps.preferences : memoryStore.preferences;
   let kbTimer = null;
-  const mcp = deps.mcp ?? (({ audience, profile, settings }) => {
-    const servers = serversFor(wideSettings(settings).mcpServers, { audience, profile });
+  const mcp = deps.mcp ?? (({ audience, profile, settings, owner = false }) => {
+    const servers = serversFor(wideSettings(settings).mcpServers, { audience, profile, owner });
     return servers.length ? createMcpRegistry({
-      servers, audience, profile, deps: { env },
+      servers, audience, profile, owner, deps: { env },
+      // connections v1: Maslow Connect entries start only through a verified launcher (dark today)
+      connectState: servers.some((x) => x.source === 'connect') ? (deps.connectState ?? connectState)() : undefined,
       // WAVE2 §4.2: connectors start through the bridge with this operator's sign-in
       connectors: { catalog: catalog(), bridge: bridgeState, operator: profile === 'kiosk' ? connectorOp ?? undefined : undefined },
     }) : null;
@@ -1192,6 +1189,11 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
   const requirePeer = async (conn, role, what) => {
     const peer = await (deps.peerOf ?? ((c) => c.peer()))(conn).catch(() => null);
     if (!peerIsFor(peer, role)) throw new HandsError('NOT_ALLOWED', what);
+  };
+  /** Is the connection's peer `role`? (no throw) */
+  const isPeer = async (conn, role) => {
+    const peer = await (deps.peerOf ?? ((c) => c.peer()))(conn).catch(() => null);
+    return peerIsFor(peer, role);
   };
   /** Throw NOT_ALLOWED unless the peer is one of `roles`. */
   const requireAnyPeer = async (conn, roles, what) => {
@@ -1553,7 +1555,11 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
         // this socket path) or from the patched Voice daemon (the kiosk orb). Hub, the CLI, MCP, the
         // overlay and anything else that claims voice is refused.
         if (req.origin?.by === 'voice') await requirePeer(conn, 'voice', 'voice starts come from push-to-talk or Voice');
-        return runs.start(conn, req);
+        // connections v1 (H6): only a start from Hub's own shell (or the overlay, which runs checks
+        // itself) may get the owner's Maslow Connect servers. Two walls: the socket peer is Hub's
+        // helper, and the helper said `owner` (hands.py start sends it only when hub_caller(): its
+        // parent is Hub's Quickshell, not an agent that ran maslow-hubctl itself)
+        return runs.start(conn, req, { fromHub: conn !== runs.uiConn && req.origin?.by === 'typed' && req.owner === true && await isPeer(conn, 'hub') });
       // wave 3 §1.6: add an instruction to the running task (runs checks who)
       case 'steer': return runs.steer(conn, req);
       case 'answer': return runs.answer(conn, req);

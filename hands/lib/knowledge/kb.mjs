@@ -34,6 +34,8 @@ export const KB_DIR_NAMES = Object.freeze({ odoo: 'odoo', procedure: 'procedures
 export const MAX_EXTRA_DIRS = 8;
 export const KB_ID_RE = /^kb:([1-9][0-9]{0,11})$/;
 export const SNIPPET_MAX = 400;
+/** A chunk's text handed out by chunk() (`hands mcp` hands_kb_get): 8 KB at most. */
+export const CHUNK_TEXT_MAX = 8192;
 export const DEFAULT_LIMIT = 5;
 export const MAX_LIMIT = 10;
 /** Matching policy chunks added after the top hits when they are not already in them. */
@@ -183,6 +185,7 @@ export function openKb({ path = kbPath(), readOnly = true } = {}) {
       snippet(chunks, 2, '', '', '…', 48) AS snip, bm25(chunks, 4.0, 2.0, 1.0) AS rank
     FROM chunks WHERE chunks MATCH ? AND (? IS NULL OR kind IN (SELECT value FROM json_each(?))) ORDER BY rank LIMIT ?`);
   const byId = db.prepare('SELECT rowid AS n, title, section, kind FROM chunks WHERE rowid = ?');
+  const bodyOf = db.prepare('SELECT rowid AS n, title, section, kind, body FROM chunks WHERE rowid = ?');
 
   const toHit = (r) => ({
     id: `kb:${r.n}`,
@@ -223,6 +226,13 @@ export function openKb({ path = kbPath(), readOnly = true } = {}) {
       if (!mm) return null;
       const r = byId.get(Number(mm[1]));
       return r ? { id: `kb:${r.n}`, title: safeText(r.title, 160), kind: r.kind, section: safeText(r.section, 160) } : null;
+    },
+    /** One chunk with its text, at most CHUNK_TEXT_MAX characters (connections v1: `hands mcp` hands_kb_get). */
+    chunk(id) {
+      const mm = typeof id === 'string' ? KB_ID_RE.exec(id) : null;
+      if (!mm) return null;
+      const r = bodyOf.get(Number(mm[1]));
+      return r ? { id: `kb:${r.n}`, title: safeText(r.title, 160), kind: r.kind, section: safeText(r.section, 160), text: String(r.body ?? '').slice(0, CHUNK_TEXT_MAX) } : null;
     },
     stats() {
       const byKind = {};

@@ -568,6 +568,9 @@ const BODY = {
       goal,
       mode: oneOf(o, 'mode', MODES, { required: true }),
       target: oneOf(o, 'target', ['demo']) ?? 'demo',
+      // connections v1 (H6): Hub's helper says so only when Hub's own shell ran it (hands.py
+      // hub_caller); the engine still checks the peer is that helper
+      owner: bool(o, 'owner'),
       origin: clean({
         by,
         surface,
@@ -661,7 +664,7 @@ const BODY = {
     const text = o.text.trim();
     if (!text) fail('text is empty');
     if (text.length > STEER_MAX_CHARS) fail(`text must be at most ${STEER_MAX_CHARS} chars`);
-    return clean({ run, text, by: oneOf(o, 'by', STEER_BY) ?? 'cli' });
+    return clean({ run, text, by: oneOf(o, 'by', STEER_BY) ?? 'cli', owner: bool(o, 'owner') });
   },
   listen: (o) => ({ action: oneOf(o, 'action', LISTEN_ACTIONS, { required: true }) }),
   live: (o) => ({ action: oneOf(o, 'action', LIVE_ACTIONS, { required: true }) }),

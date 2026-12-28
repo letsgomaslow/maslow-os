@@ -445,6 +445,14 @@ export function createRouter({ loadSettings, deps = {} }) {
     };
   }
 
+  /**
+   * The provider with `row`: the settings row it was made from. A run's gates judge this row for
+   * the whole run, so a settings change mid-run never changes the tier of the brain already running.
+   */
+  function ranOn(p, row) {
+    return { ...p, row: row && typeof row === 'object' ? { ...row } : null };
+  }
+
   function counted(p) {
     let closed = false;
     busy += 1;
@@ -620,19 +628,19 @@ export function createRouter({ loadSettings, deps = {} }) {
         throw new ProviderError(SUBSCRIPTION_STAFF_ONLY, 'BRAIN_NOT_ALLOWED');
       }
       if (ps?.name === 'local') await assertLocalMemory();
-      return counted(await maybeSplit(create(ps, { ...common, audience: 'public' }), ps, 'public', erpTarget, common));
+      return ranOn(counted(await maybeSplit(create(ps, { ...common, audience: 'public' }), ps, 'public', erpTarget, common)), ps);
     }
 
     if (state.audience === 'owner') {
       const ps = settings?.provider;
       if (PROVIDER_INFO[ps?.name]?.billing !== 'subscription') {
         if (ps?.name === 'local') await assertLocalMemory();
-        return counted(await maybeSplit(create(ps, { ...common, audience: 'owner' }), ps, 'owner', erpTarget, common));
+        return ranOn(counted(await maybeSplit(create(ps, { ...common, audience: 'owner' }), ps, 'owner', erpTarget, common)), ps);
       }
       const got = await ownerSubscription(ps, common);
       if (got.p) {
         lastFallback = null;
-        return maybeSplit(runView(got.p), ps, 'owner', erpTarget, common);
+        return ranOn(await maybeSplit(runView(got.p), ps, 'owner', erpTarget, common), ps);
       }
       // the owner's plan cannot take this run: the backup brain does, and says so (never just fail)
       const bk = backupRow(settings);
@@ -642,7 +650,7 @@ export function createRouter({ loadSettings, deps = {} }) {
       lastFallback = { ...fallback, at: new Date(clock.now()).toISOString() };
       log('owner brain fell back for this run', { from: ps.name, to: bk.name, reason: got.reason });
       const p = counted(await maybeSplit(create(bk, { ...common, audience: 'owner' }), bk, 'owner', erpTarget, common));
-      return { ...p, fallback, row: { ...bk } };
+      return { ...ranOn(p, bk), fallback };
     }
 
     if (expired()) {
@@ -654,7 +662,7 @@ export function createRouter({ loadSettings, deps = {} }) {
     const ss = staffSettings(settings);
     if (PROVIDER_INFO[ss.name]?.billing !== 'subscription') {
       if (ss.name === 'local') await assertLocalMemory();
-      return counted(await maybeSplit(create(ss, { ...common, audience: 'staff' }), ss, 'staff', erpTarget, common));
+      return ranOn(counted(await maybeSplit(create(ss, { ...common, audience: 'staff' }), ss, 'staff', erpTarget, common)), ss);
     }
     const rec = staff;
     if (!rec || !(await verifyDir(rec))) {
@@ -671,7 +679,7 @@ export function createRouter({ loadSettings, deps = {} }) {
       const brain = { dir: rec.dir, operator: state.operator, verify: () => verifyDir(rec) };
       rec.provider = create(ss, { ...common, audience: 'staff', brain, subscription: deps.subscription });
     }
-    return maybeSplit(runView(rec.provider), ss, 'staff', erpTarget, common);
+    return ranOn(await maybeSplit(runView(rec.provider), ss, 'staff', erpTarget, common), ss);
   }
 
   return {

@@ -340,11 +340,18 @@ function checkWide(obj, errs) {
     if (!isObj(obj.knowledge)) errs.push('knowledge: not an object');
     else for (const [k, v] of Object.entries(obj.knowledge)) {
       if (k === 'extraDirs') errs.push(...extraDirsProblems(v));
-      else if (k !== 'enabled') errs.push(`knowledge.${k}: unknown key`);
-      else if (typeof v !== 'boolean') errs.push('knowledge.enabled: not a boolean');
+      else if (k !== 'enabled' && k !== 'mcpShare') errs.push(`knowledge.${k}: unknown key`);
+      else if (typeof v !== 'boolean') errs.push(`knowledge.${k}: not a boolean`);
     }
   }
 }
+
+/**
+ * Connections v1: may `hands mcp` share the knowledge and accepted preferences, read only, with
+ * other agents? Only on the desktop profile (load() reports kiosk while the Omarchy kiosk flag
+ * exists) and only with knowledge.mcpShare true (Hub `knowledge-share on`, a confirm). Default off.
+ */
+export const mcpShareOn = (s) => s?.profile === 'desktop' && s?.knowledge?.enabled !== false && s?.knowledge?.mcpShare === true;
 
 /** At most this many knowledge.extraDirs (Hub's KB_MAX_DIRS), each an absolute path of at most 300 characters. */
 export const MAX_KB_EXTRA_DIRS = 8;

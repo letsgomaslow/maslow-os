@@ -21,7 +21,7 @@ import {
   ERROR_CODES, QUESTION_FIXED_OPTIONS, QUESTION_TITLES, newRunId, newNonce,
   DEFAULT_GLIDE_MS, GLIDE_SETTLE_MS, PIXEL_KINDS, PROVIDER_INFO, VOICE_AREAS_MAX_AGE_MS,
 } from '../protocol.mjs';
-import { VOICE_MAX, TOUCH_ONLY, erpTierOk } from '../risk/floor.mjs';
+import { VOICE_MAX, TOUCH_ONLY, erpTierOk, accountTierOk } from '../risk/floor.mjs';
 import { CATEGORY_RANK } from '../risk/categories.mjs';
 import { assess as defaultAssess } from '../risk/policy.mjs';
 import { originAllowed, providerFor, wideSettings } from '../settings.mjs';
@@ -52,6 +52,8 @@ import { gateProfile, stepPermit } from '../access/write-gate.mjs';
 import { createSteerQueue, steeredEvent } from '../agent/steer.mjs';
 import { answerShare, capAnswer } from '../agent/answer.mjs';
 import { KIOSK_LOOKUP_KINDS } from '../agent/tools.mjs';
+import { accountGate, keepAccountGate } from '../connect/taint.mjs';
+import { isConnectName } from '../connect/connect.mjs';
 import { GROQ_BUSY_SAY, GROQ_TOO_LARGE_SAY, GROQ_WAIT_SAY } from '../providers/groq.mjs';
 
 /** Recent run events replayed to a subscriber that arrives after `start` returned. */
@@ -303,9 +305,11 @@ export class RunManager {
    * Start a run (§3.1 `start`). Returns at once; the run continues in the background.
    * @param {object} conn
    * @param {{goal:string, mode:string, origin:{by:string, session?:string, turn?:string}}} req
+   * @param {{fromHub?:boolean}} [o]  set by the engine only, after it checked the socket peer is
+   *   Hub's helper (connections v1, H6); never read from the request
    * @returns {{run:string, mode:string}}
    */
-  start(conn, req) {
+  start(conn, req, { fromHub = false } = {}) {
     const s = this.d.loadSettings();
     if (s.error) throw new HandsError('HANDS_DISABLED', 'settings are invalid');
     if (!s.enabled || this.killed) throw new HandsError('HANDS_OFF', 'Hands is switched off');
@@ -339,6 +343,12 @@ export class RunManager {
       steer: createSteerQueue(), steered: false,
       // Hands Live (WIRING.md 4): the page addresses this run looked at, for sensitiveScreen()
       urls: new Set(),
+      // connections v1: the owner's Maslow Connect servers only for a desktop run the owner started
+      // from Hub or the overlay (never voice, the CLI, `hands mcp` or another agent: H6); after a
+      // Connect read the run is `accountRead` (connect/taint.mjs), and a run that used one is
+      // never saved as steps
+      ownerAccounts: wideSettings(s.settings).profile === 'desktop' && (fromHub === true || (!!conn && conn === this.uiConn)),
+      accountRead: false, accountOrigin: null, connectUsed: false,
     };
     run.audience = this.#audience(run);
     this.run = run;
@@ -422,9 +432,14 @@ export class RunManager {
       by = 'voice';
     } else if (req.by === 'typed') {
       await this.#requirePeer(conn, 'hub');
+      // connections v1 (H6): a run with the owner's accounts takes Hub's instructions only from
+      // Hub's own shell (hands.py steer sends `owner` only then), never from an agent running the helper
+      if (run.ownerAccounts === true && req.owner !== true) throw new HandsError('NOT_ALLOWED', 'this task uses your accounts: steer it from Hub or the overlay');
       by = 'typed';
     } else {
       await this.#requirePeer(conn, 'cli');
+      // H6: the CLI is any program on this machine (another agent too): never into an accounts run
+      if (run.ownerAccounts === true) throw new HandsError('NOT_ALLOWED', 'this task uses your accounts: steer it from Hub or the overlay');
       by = 'cli';
     }
     if (run.finished || this.run !== run) throw new HandsError('NO_RUN', 'no such run');
@@ -826,6 +841,9 @@ export class RunManager {
       // wave 3 §3.5: a split brain stays off unless the run is known not to start on the ERP
       provider = await this.d.router.providerForRun({ slot: run.audience, erpTarget: this.#startsOnErp(run) });
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
+      // review 2026-12-27: the row of the brain that started this run, kept for the whole run, so
+      // switching settings.provider mid-run never changes the tier the running brain is judged by
+      run.brainRow = provider?.row ?? this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(this.d.loadSettings().settings, run.audience) ?? null;
       this.#noteFallback(run, provider);
       await this.#wideSetup(run, provider);
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
@@ -883,9 +901,13 @@ export class RunManager {
     this.#statusUpdate();
   }
 
-  /** The settings row of the brain this run uses: the fallback's when it fell back, else the router's. */
+  /**
+   * The settings row of the brain this run uses: the one recorded when its provider was made (the
+   * fallback's when it fell back); live settings only before a provider exists.
+   */
   #brainRow(run, settings) {
-    return run.brainRow ?? this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(settings, run.audience);
+    if (run.brainRow !== undefined) return run.brainRow;
+    return this.d.router.runSettings?.({ slot: run.audience }) ?? providerFor(settings, run.audience);
   }
 
   /** Wave 1 run setup (WAVE1 §2.4, §4.6, §5): vision caps, budgets, knowledge, outside tools, hints, ui. */
@@ -942,7 +964,7 @@ export class RunManager {
     const mcpOk = !run.preset || run.preset.mcp === 'on' || (run.preset.mcp === 'staff' && run.staff);
     if (run.mode !== 'guide' && this.d.mcp && mcpOk) {
       try {
-        run.mcp = this.d.mcp({ audience: run.audience, profile: run.profile, settings: s }) ?? null;
+        run.mcp = this.d.mcp({ audience: run.audience, profile: run.profile, settings: s, owner: run.ownerAccounts === true }) ?? null;
         await run.mcp?.start();
       } catch (e) {
         this.d.log?.info?.('mcp start failed', { error: e });
@@ -983,6 +1005,8 @@ export class RunManager {
     } catch {
       hit = null;
     }
+    // connections v1: steps that called a Maslow Connect tool are never replayed
+    if (hit && (hit.procedure?.steps ?? []).some((st) => st?.kind === 'tool' && isConnectName(st.args?.tool))) hit = null;
     if (!hit) return provider;
     run.replayId = hit.procedure.id;
     run.replay = createReplayBrain({
@@ -1003,7 +1027,7 @@ export class RunManager {
     if (!store) return;
     try {
       // wave 3 §1.6: a steered run is not recorded (its steps follow two requests, not the goal)
-      const p = run.steered ? null : run.recorder?.finish({ ok: outcome === 'done', code: null, mode: run.mode }) ?? null;
+      const p = run.steered || run.connectUsed ? null : run.recorder?.finish({ ok: outcome === 'done', code: null, mode: run.mode }) ?? null;
       // A run the saved steps drove start to end taught nothing new; a healed one goes back to review.
       const st = run.replay?.stats();
       const plainReplay = !!st && st.healed === 0 && !st.handedOver;
@@ -1198,7 +1222,7 @@ export class RunManager {
     const grantedFor = (t, snapshot) => this.#hasGrant(t, snapshot?.origin);
     const toolRisk = (name) => {
       const m = run.mcp?.resolve?.(name);
-      if (m) return { mcp: true, category: m.category, level: m.level, label: m.label, tool: m.tool };
+      if (m) return { mcp: true, category: m.category, level: m.level, label: m.label, tool: m.tool, source: m.source ?? 'local' };
       return b.toolEffect?.(name) ?? null;
     };
     const ctxFor = (snapshot) => {
@@ -1223,6 +1247,8 @@ export class RunManager {
         profile: run.profile,
         // 2026-12-26 review: the profile now (the kiosk flag may have appeared since the run started)
         liveProfile: wideSettings(settings).profile,
+        // connections v1 (connect/taint.mjs): the run read account data, and on which page
+        accountRead: run.accountRead === true, accountOrigin: run.accountOrigin ?? null, snapshot,
       };
     };
 
@@ -1279,7 +1305,10 @@ export class RunManager {
         ctx.focusTarget = b.windowAt?.(action.w) ?? null;
         ctx.granted = grantedFor(ctx.focusTarget, snapshot);
       }
-      const a = this.#raise(run, action, snapshot, this.assessFn(action, snapshot, ctx), ctx, extra);
+      // connections v1: after an account read the gate raises first, and what it set survives the
+      // rules and the preset (they only raise); on the desktop no MCP card skips its card in Open
+      let a = keepAccountGate(this.#raise(run, action, snapshot, accountGate(action, this.assessFn(action, snapshot, ctx), ctx), ctx, extra));
+      if (action.kind === 'tool' && a.level === 'confirm' && run.profile === 'desktop' && run.mcp?.resolve?.(action.name)) a = { ...a, noOpenSkip: true };
       // wave 3 §2.1 (R2-6): on the desktop profile (or a kiosk that opted in) an approved non-ERP
       // app may write to its own site during any step; the ERP and refused steps are unchanged.
       if (a.permit && ctx.route === 'cdp') {
@@ -1322,12 +1351,27 @@ export class RunManager {
     let act;
     if (run.mode === 'do') {
       act = async (action, { snapshot, assessment, label }) => {
+        // connections v1 (connect/taint.mjs): the owner tapped Allow on "Type here after reading your
+        // accounts?" for this page; later input on the same origin needs no card. A step reaches act
+        // with that card only after a touch (touch only, no Open shortcut).
+        if (run.accountRead && assessment?.accountTaint === true && typeof assessment.accountPage === 'string') run.accountOrigin = assessment.accountPage;
         if (action.kind === 'highlight') {
           showTarget(action, snapshot, 'working');
           return { ok: true };
         }
         if (action.kind === 'tool' && run.mcp?.resolve?.(action.name)) {
           // An owner-allowlisted MCP tool (WAVE1 §5.3): the result is data, capped and fenced by the loop.
+          const connect = run.mcp.resolve(action.name)?.source === 'connect';
+          if (connect) {
+            // connections v1: the kiosk flag may have appeared; then every Connect server stops now
+            if (!stillDesktop()) {
+              await run.mcp.stopConnect?.().catch(() => {});
+              return { ok: false, refused: 'desktop_only', error: 'refused: this machine is a kiosk now' };
+            }
+            // whatever comes back is account data: the rest of the run is gated (connect/taint.mjs)
+            run.accountRead = true;
+            run.connectUsed = true;
+          }
           const r = await run.mcp.call(action.name, action.args ?? {}, { signal: run.ac.signal });
           this.#auditStep(run, action, assessment, null);
           const note = r?.images?.length ? 'the tool sent an image, which is not shown' : undefined;
@@ -1487,13 +1531,22 @@ export class RunManager {
       toolScope: () => {
         const ok = this.#imagesOk(run, { snapshot: lastSnap }).ok;
         const desk = (hostOk || prefsOk) && stillDesktop();
+        // connections v1: once the kiosk flag appears, every Maslow Connect server of the run stops
+        if (run.mcp?.stopConnect && !run.connectStopped && !stillDesktop()) {
+          run.connectStopped = true;
+          Promise.resolve(run.mcp.stopConnect()).catch(() => {});
+        }
         return {
           route: b.route === 'desktop' ? 'desktop' : 'dom',
           images: ok && !!lastSnap?.wide?.image,
           look: ok,
           windows: b.windowsAvailable === true,
           lookup: !!run.kb,
-          extra: run.mode === 'guide' ? [] : [...(b.toolDecls?.() ?? []), ...(run.mcp?.decls?.() ?? [])],
+          // connections v1 (H3): Connect tools only while this is a desktop and the brain may hold
+          // account data (floor.accountTierOk: paid, local, or the owner's Claude Code plan, owner
+          // 2026-12-27); risk/policy refuses a call otherwise too
+          extra: run.mode === 'guide' ? [] : [...(b.toolDecls?.() ?? []),
+            ...(run.mcp?.decls?.({ connect: stillDesktop() && accountTierOk(brainRow(settingsNow()), { audience: this.#audience(run), profile: run.profile }) }) ?? [])],
           commands: hostOk && desk,
           apps: hostOk && desk ? hostApps() : [],
           prefs: prefsOk && desk,
@@ -1544,6 +1597,11 @@ export class RunManager {
       } : undefined,
       // wave 2 (WAVE2 §2.1): every settled step goes to the recorder (it keeps typed text only until finish)
       onStep: run.recorder ? ({ action, snapshot, assessment, label, result }) => {
+        // connections v1 (M1): a Connect step is never recorded, and its run is never saved as steps
+        if (action?.kind === 'tool' && (isConnectName(action.name) || run.mcp?.resolve?.(action.name)?.source === 'connect')) {
+          run.connectUsed = true;
+          return;
+        }
         run.recorder.step({ action, snapshot, label, assessment, ok: result?.ok !== false && !result?.dry_run });
       } : undefined,
       beforeAct: async () => {
@@ -1578,7 +1636,9 @@ export class RunManager {
       wait: b.waitFor ? (w) => b.waitFor(w) : undefined,
       // final judge F6: a run that has read ERP data counts as on the ERP for the split brain, so a
       // free step brain never gets that history (not only because a tainted run cannot leave the ERP).
-      erpPage: (snap) => (run.tainted ? true : b.route === 'desktop' ? undefined : b.riskInfo(snap).appRules?.erp === true),
+      // Connections v1 (H3): so does a run that read the owner's accounts (only a paid or local step
+      // brain, stepErpOk, may take its turns)
+      erpPage: (snap) => (run.tainted || run.accountRead ? true : b.route === 'desktop' ? undefined : b.riskInfo(snap).appRules?.erp === true),
       // final judge F2: the free Groq plan waits for its per-minute limit; the bar says so
       providerWait: () => {
         if (this.run === run && !run.finished) this.#setUi({ step: { n: run.step ?? 0, say: GROQ_WAIT_SAY } });
@@ -1853,7 +1913,8 @@ export class RunManager {
     // Open mode without restrictions (decisions.md 2026-12-23 12:45): no Allow card; the step goes
     // ahead as if allowed, with the same permit an allowed card gives. settings.openAsk true puts
     // the cards back (the confirmation floor of 12:35). The trust layer still shows every step.
-    if (openNoAsk(run, this.d.loadSettings().settings)) {
+    // connections v1: never for a card that must be seen (an MCP call on the desktop, after an account read)
+    if (a?.noOpenSkip !== true && openNoAsk(run, this.d.loadSettings().settings)) {
       run.lastAnswerBy = 'open';
       return Promise.resolve(true);
     }
@@ -1931,6 +1992,9 @@ export class RunManager {
     if (!q || q.id !== req.question) throw new HandsError('NO_PENDING_PROMPT', 'no such question');
     if (req.option !== undefined && !q.options.some((o) => o.id === req.option)) throw new HandsError('INVALID_REQUEST', 'no such option');
     const by = conn && conn === this.uiConn ? 'touch' : ['voice', 'mcp', 'cli'].includes(req.by) ? req.by : 'cli';
+    // connections v1 (H6): in a run with the owner's accounts only the person answers (the overlay,
+    // or Voice, which answer() peer-checks); `hands mcp` and the CLI could be another agent
+    if (run.ownerAccounts === true && by !== 'touch' && by !== 'voice') throw new HandsError('NOT_ALLOWED', 'this task uses your accounts: answer on the screen');
     const answer = req.option !== undefined ? { option: req.option } : { text: safeText(req.text, 200) };
     this.#resolveQuestion(run, answer, by);
     return { id: q.id, by };
