@@ -709,6 +709,7 @@ test('owner, this computer\'s login: the CLI is named the owner\'s config dir; H
   assert.equal(made.brain.claudeConfig, s.claude);
   assert.equal(made.brain.dir, ownerBrainDir(s.env), 'HOME, cwd, socket and MCP config still live in the brain dir');
   assert.equal(await made.brain.verify(), true);
+  assert.deepEqual(r.row, COMPUTER_SETTINGS.provider);
   await r.close();
   assert.equal(s.router.signInEnv(), null, 'Hub never opens a sign-in into the owner\'s own dir');
   s.untouched();
