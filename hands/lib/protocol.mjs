@@ -344,6 +344,13 @@ export const MAX_GLIDE_MS = 2000;
 export const GLIDE_SETTLE_MS = 80;
 /** At most this many reserved rects from the overlay. */
 export const MAX_RESERVED = 8;
+/**
+ * 2026-12-28: Maslow Voice's orb layer is full-screen and mostly see-through. The patched orb
+ * reports the rects it draws and takes input in (layer px, at most MAX_VOICE_RECTS) through the
+ * overlay's `ui {voice}` notice; a report older than VOICE_AREAS_MAX_AGE_MS no longer counts.
+ */
+export const MAX_VOICE_RECTS = 16;
+export const VOICE_AREAS_MAX_AGE_MS = 2500;
 /** Where a target's centre is put when it has to be scrolled clear of reserved rects (ux.md §3), panel px. */
 export const REVEAL_BAND = Object.freeze([260, 560]);
 export const MAX_STEPS = 25;
@@ -502,16 +509,30 @@ function bool(obj, key, { required = false } = {}) {
 const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
 const finiteIn = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
 /** Overlay reserved rects (§3.4, ux.md §3): at most MAX_RESERVED panel-px rects, rounded. */
-function rects(obj, key) {
+function rects(obj, key, max = MAX_RESERVED) {
   const v = obj[key];
   if (v === undefined) return undefined;
-  if (!Array.isArray(v) || v.length > MAX_RESERVED) fail(`${key} must be a list of at most ${MAX_RESERVED} rects`);
+  if (!Array.isArray(v) || v.length > max) fail(`${key} must be a list of at most ${max} rects`);
   return v.map((r) => {
     if (!isObj(r) || !['x', 'y'].every((k) => finiteIn(r[k], -10000, 10000)) || !['w', 'h'].every((k) => finiteIn(r[k], 0, 10000))) {
       fail(`${key} has a malformed rect`);
     }
     return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) };
   });
+}
+const VOICE_MONITOR_RE = /^[A-Za-z0-9._-]{1,40}$/;
+/**
+ * The Voice orb's areas (2026-12-28), from the overlay's `ui` notice: null withdraws them, else
+ * {monitor, w, h, rects}: the layer's monitor and logical size, and its rects in layer px.
+ */
+function voiceAreas(obj) {
+  const v = obj.voice;
+  if (v === undefined || v === null) return v;
+  if (!isObj(v)) fail('voice must be an object or null');
+  const monitor = str(v, 'monitor', 40, { required: true, re: VOICE_MONITOR_RE });
+  if (!finiteIn(v.w, 1, 10000) || !finiteIn(v.h, 1, 10000)) fail('voice size is malformed');
+  if (v.rects === undefined) fail('voice.rects is required');
+  return { monitor, w: Math.round(v.w), h: Math.round(v.h), rects: rects(v, 'rects', MAX_VOICE_RECTS) };
 }
 /** The overlay's `hello` (ux.md §7): glide time, screen, reserved rects, reduced motion. */
 function helloBody(h) {
@@ -614,7 +635,8 @@ const BODY = {
   check_provider: () => ({}),
   sign_in_env: () => ({}),
   // §3.4: the overlay's reserved rects changed (orb moved, card size changed).
-  ui: (o) => clean({ reserved: rects(o, 'reserved') }),
+  // 2026-12-28: and the Voice orb's areas (its layer is full-screen; only these cover).
+  ui: (o) => clean({ reserved: rects(o, 'reserved'), voice: voiceAreas(o) }),
   access(o) {
     return clean({ mode: oneOf(o, 'mode', ACCESS_MODES, { required: true }), unlocked: bool(o, 'unlocked') });
   },

@@ -502,6 +502,45 @@ Item {
     onTriggered: link.sendReserved(P.reservedFor(root.sw, root.sh, geo.orbRect))
   }
 
+  // --- the Voice orb's areas (2026-12-28) ---------------------------------------------
+  // The patched orb's layer is full-screen and mostly see-through; the orb puts what of it it draws
+  // and takes input in on the bridge (orbAreas). Passed to the engine as `ui {voice}` so Hands'
+  // press check refuses only that: on a desktop only (the bridge's desktop gate: status.json
+  // desktop, the kiosk flag known absent), only while the orb's report is fresh, again every
+  // VOICE_AREAS_REPEAT_MS. Anything else is said once as null, and the engine keeps the whole
+  // layer covering (as it does with no word at all).
+  property string voiceSentText: "null"
+  property real voiceSentAt: 0
+  function voiceAreasNow() {
+    if (!orbBridge.orbAttached || orbBridge.desktop !== true) return null
+    if (Date.now() - orbBridge.orbAreasAt > P.VOICE_AREAS_STALE_MS) return null
+    return P.cleanVoiceAreas(orbBridge.orbAreas)
+  }
+  function sendVoice() {
+    if (!link.connected) return
+    var a = voiceAreasNow()
+    var t = JSON.stringify(a)
+    var now = Date.now()
+    if (t === voiceSentText && (a === null || now - voiceSentAt < P.VOICE_AREAS_REPEAT_MS)) return
+    if (link.send(P.voiceNotice(a))) { voiceSentText = t; voiceSentAt = now }
+  }
+  Connections {
+    target: orbBridge
+    function onOrbAreasChanged() { root.sendVoice() }
+    function onOrbAttachedChanged() { root.sendVoice() }
+    function onDesktopChanged() { root.sendVoice() }
+  }
+  // A new engine connection starts with no areas (runs.mjs overlayDefaults).
+  Connections {
+    target: link
+    function onConnectedChanged() { root.voiceSentText = "null"; root.sendVoice() }
+  }
+  Timer {
+    interval: 250; repeat: true
+    running: link.connected && (orbBridge.orbAreas !== null || root.voiceSentText !== "null")
+    onTriggered: root.sendVoice()
+  }
+
   // --- glass keyboard rect --------------------------------------------------------
   property var kbState: null
   property bool kbShown: true    // until known: keep the keyboard reachable

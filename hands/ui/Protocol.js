@@ -259,6 +259,36 @@ function pause(run) { return run ? { v: V, op: "pause", run: run } : null }
 function resume(run) { return run ? { v: V, op: "resume", run: run } : null }
 function reservedNotice(rects) { return { v: V, op: "ui", reserved: rects } }
 
+// ------------------------------------------------------------- the Voice orb's areas (2026-12-28)
+//
+// Patched (voice-patch/orb), Maslow Voice's orb layer is full-screen and mostly see-through, so
+// Hands' press check refused every press under it. The orb puts on the bridge (orbAreas) the
+// rects it draws and takes input in; Service.qml passes them to the engine as `ui {voice}`, on a
+// desktop only, only while fresh, repeated every VOICE_AREAS_REPEAT_MS. null means unknown: the
+// engine keeps the whole layer covering. The engine's numbers (lib/protocol.mjs; overlay-protocol test):
+var MAX_VOICE_RECTS = 16
+var VOICE_AREAS_MAX_AGE_MS = 2500
+/** Repeat the same areas this often, so the engine's copy stays fresh. */
+var VOICE_AREAS_REPEAT_MS = 1000
+/** An orb report older than this is not passed on (the orb reports every 250 ms while a run is on). */
+var VOICE_AREAS_STALE_MS = 1000
+
+/** The orb's areas as the engine takes them ({monitor, w, h, rects}, rounded), or null. */
+function cleanVoiceAreas(a) {
+  if (!isObj(a) || typeof a.monitor !== "string" || !MONITOR_RE.test(a.monitor)) return null
+  if (!num(a.w) || !num(a.h) || a.w < 1 || a.h < 1 || a.w > 10000 || a.h > 10000) return null
+  if (!Array.isArray(a.rects) || a.rects.length > MAX_VOICE_RECTS) return null
+  var rs = []
+  for (var i = 0; i < a.rects.length; i++) {
+    var r = a.rects[i]
+    if (!isObj(r) || !num(r.x) || !num(r.y) || !num(r.w) || !num(r.h)) return null
+    if (r.w < 0 || r.h < 0 || Math.abs(r.x) > 10000 || Math.abs(r.y) > 10000 || r.w > 10000 || r.h > 10000) return null
+    rs.push({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.w), h: Math.round(r.h) })
+  }
+  return { monitor: a.monitor, w: Math.round(a.w), h: Math.round(a.h), rects: rs }
+}
+function voiceNotice(areas) { return { v: V, op: "ui", voice: areas ? areas : null } }
+
 // ------------------------------------------------------------- hold-to-talk (hub plan §4 Phase 4)
 //
 // The overlay's mic button sends {op:"listen", action} on its own ui connection; the engine

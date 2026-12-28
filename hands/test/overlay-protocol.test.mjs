@@ -17,7 +17,7 @@ import { RunManager } from '../lib/server/runs.mjs';
 import { createScriptedProvider } from '../lib/providers/scripted.mjs';
 import {
   validateRequest, encodeLine, LineDecoder, UI_PHASES, CARD_KINDS, MODES, UI_SILENCE_MS,
-  CATCHER_CAP_S, CARD_TAP_GUARD_MS, MAX_FRAME, ANSWER_BY,
+  CATCHER_CAP_S, CARD_TAP_GUARD_MS, MAX_FRAME, ANSWER_BY, MAX_VOICE_RECTS, VOICE_AREAS_MAX_AGE_MS,
 } from '../lib/protocol.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -946,4 +946,29 @@ test('overlay loads on a shell without qs.Commons IpcRegistry/ShellIpc (maslow-o
     assert.ok(!/Commons\.IpcRegistry\.\w+\(/.test(src), `${name}: the registry only through shellIpc()`);
   }
   assert.match(code('Service.qml'), /typeof r\.register === "function"/);
+});
+
+test('2026-12-28: the Voice orb\'s areas go to the engine cleaned, fresh, and as the engine takes them', () => {
+  assert.equal(P.MAX_VOICE_RECTS, MAX_VOICE_RECTS);
+  assert.equal(P.VOICE_AREAS_MAX_AGE_MS, VOICE_AREAS_MAX_AGE_MS);
+  // repeated well inside the engine's age; an orb report older than STALE is not passed on
+  assert.ok(P.VOICE_AREAS_REPEAT_MS * 2 <= VOICE_AREAS_MAX_AGE_MS);
+  assert.ok(P.VOICE_AREAS_STALE_MS + P.VOICE_AREAS_REPEAT_MS <= VOICE_AREAS_MAX_AGE_MS);
+  const a = { monitor: 'eDP-1', w: 1440, h: 900, rects: [{ x: 1316.2, y: 776, w: 124, h: 124.6 }], extra: 'dropped' };
+  const c = plain(P.cleanVoiceAreas(a));
+  assert.deepEqual(c, { monitor: 'eDP-1', w: 1440, h: 900, rects: [{ x: 1316, y: 776, w: 124, h: 125 }] });
+  for (const n of [P.voiceNotice(c), P.voiceNotice(null)]) {
+    const v = validateRequest(JSON.parse(P.encode(n)));
+    assert.ok(v.ok, JSON.stringify(v.error));
+    assert.equal(v.req.reserved, undefined, 'the reserved rects are left alone');
+  }
+  assert.deepEqual(plain(validateRequest(JSON.parse(P.encode(P.voiceNotice(c)))).req.voice), c);
+  assert.equal(validateRequest(JSON.parse(P.encode(P.voiceNotice(null)))).req.voice, null);
+  // anything the engine would refuse is null here (unknown: the engine keeps the whole layer)
+  for (const bad of [null, undefined, 'x', [], { ...a, monitor: '' }, { ...a, monitor: 'a b' }, { ...a, w: 0 }, { ...a, h: NaN },
+    { ...a, rects: 'all' }, { ...a, rects: [{ x: 0, y: 0, w: -1, h: 1 }] }, { ...a, rects: [{ x: 'a', y: 0, w: 1, h: 1 }] },
+    { ...a, rects: Array.from({ length: MAX_VOICE_RECTS + 1 }, () => ({ x: 0, y: 0, w: 1, h: 1 })) }]) {
+    assert.equal(P.cleanVoiceAreas(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(plain(P.cleanVoiceAreas({ ...a, rects: [] })).rects.length, 0, 'nothing of the orb up');
 });

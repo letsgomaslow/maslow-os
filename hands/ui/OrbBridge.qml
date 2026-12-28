@@ -51,6 +51,15 @@ QtObject {
   property var orbClaims: []
   /** {x, y, w, h}, the orb's centred stage area to keep clear (screen px), or null. */
   property var orbRect: null
+  /**
+   * 2026-12-28: what of its full-screen layer the orb draws and takes input in, {monitor, w, h,
+   * rects} in that layer's px, or null (unknown). The orb sets it every 250 ms while a Hands run is
+   * on; Service.qml passes it to the engine (desktop only, fresh only) for Hands' press check.
+   */
+  property var orbAreas: null
+  /** When orbAreas was last set (Date.now()). */
+  property real orbAreasAt: 0
+  onOrbAreasChanged: orbAreasAt = Date.now()
 
   /** The engine's reply to one of the bridge's own ops: {id, ok, op, code?, message?, run?}. */
   signal reply(var r)

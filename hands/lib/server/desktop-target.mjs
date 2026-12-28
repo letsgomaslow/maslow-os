@@ -80,9 +80,12 @@ export function createDesktopOpener({ env = process.env, loadSettings, deps }) {
    * @param {{run:string, mode:string, target:object, access:{mode:string, profile:string},
    *   onEnd:(code:string, reason?:string) => void, onPersonMoved?:() => void,
    *   setShot?:(on:boolean) => void, cardOpen?:() => boolean, overlayRects?:() => object[],
+   *   voiceAreas?:() => object|null,
    *   granted?:(t:object) => boolean, allowTarget?:(t:object) => {ok:boolean, reason?:string}}} o
    *   `granted`: the app grant is held for a window; without it a window's title stays out of the
    *   window list (review #6). Missing means none is.
+   *   `voiceAreas`: the Voice orb's fresh areas report for this run, or null (modes.mjs
+   *   voiceLayerRects); read again for every press check and capture.
    */
   return async function openDesktop(o) {
     const { access } = o;
@@ -148,13 +151,14 @@ export function createDesktopOpener({ env = process.env, loadSettings, deps }) {
     // Overlay input rects in the overlay's own px: checkPoint places them at the overlay layer's
     // position, i.e. on the monitor the overlay is on, whichever is focused (review #17).
     const overlayLayout = () => o.overlayRects?.() ?? [];
+    const voiceNow = () => o.voiceAreas?.() ?? null;
 
     const input = await deps.createInput({
       profile: access.profile,
       isBlocked: () => closed || o.cardOpen?.() === true,
       checkPoint: async (pt) => {
         const [clients, layers] = await Promise.all([deps.hypr('clients'), deps.hypr('layers')]);
-        const r = accessCheckPoint(pt, { target, clients, layers, overlayRects: overlayLayout() });
+        const r = accessCheckPoint(pt, { target, clients, layers, overlayRects: overlayLayout(), voiceAreas: voiceNow() });
         return r;
       },
       layout: async () => (await deps.hypr('monitors')),
@@ -250,7 +254,7 @@ export function createDesktopOpener({ env = process.env, loadSettings, deps }) {
           // review #5: grim captures the screen, so whatever floats over the window is blacked out.
           let covers = null;
           try {
-            covers = coverRects(target, { clients: hy?.clients, monitors: hy?.monitors, layers: await deps.hypr('layers') });
+            covers = coverRects(target, { clients: hy?.clients, monitors: hy?.monitors, layers: await deps.hypr('layers'), voiceAreas: voiceNow() });
           } catch {
             covers = null;
           }
