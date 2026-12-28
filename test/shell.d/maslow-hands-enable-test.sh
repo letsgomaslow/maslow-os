@@ -149,4 +149,4 @@ grep -Fq 'run_first_run_step optional "turn on Maslow Hands"' "$ROOT/bin/omarchy
 # packages (maslow-os-iso builder/local-packages.sh) provide it; until then a fresh ISO would stop
 # at pacman -Syw. Everything above works without it in the base list.
 ! grep -qxF maslow-hands "$ROOT/install/omarchy-base.packages" || fail "maslow-hands is not in the base packages until it is published"
-pass "a fresh install carries maslow-hands and turns it on at first run"
+pass "a fresh install turns maslow-hands on at first run when it is installed (not yet in the base packages)"
