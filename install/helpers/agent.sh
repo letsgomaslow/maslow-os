@@ -14,6 +14,13 @@ omarchy_agent_resolve() {
   agy | antigravity | antigravity-cli | gemini | gemini-cli) OMARCHY_AGENT_ID="agy"; OMARCHY_AGENT_NAME="Antigravity"; OMARCHY_AGENT_PACKAGE="antigravity-cli" ;;
   hermes) OMARCHY_AGENT_ID="hermes"; OMARCHY_AGENT_NAME="Hermes"; OMARCHY_AGENT_PACKAGE="hermes" ;;
   copilot | github-copilot) OMARCHY_AGENT_ID="copilot"; OMARCHY_AGENT_NAME="GitHub Copilot"; OMARCHY_AGENT_PACKAGE="copilot" ;;
+  openclaw) OMARCHY_AGENT_ID="openclaw"; OMARCHY_AGENT_NAME="OpenClaw"; OMARCHY_AGENT_PACKAGE="openclaw" ;;
+  cursor | cursor-agent) OMARCHY_AGENT_ID="cursor-agent"; OMARCHY_AGENT_NAME="Cursor CLI"; OMARCHY_AGENT_PACKAGE="cursor-agent" ;;
+  muse | muse-code | musecode)
+    OMARCHY_AGENT_ID="muse"; OMARCHY_AGENT_NAME="Muse Code"
+    # Meta's launcher verifies and updates the native binary for this platform.
+    OMARCHY_AGENT_PACKAGE="http:muse[url=https://api.meta.ai/muse-launcher.sh,bin=muse,version_list_url=https://api.meta.ai/muse-code/channels/muse-stable,version_json_path=.version]"
+    ;;
   *) return 1 ;;
   esac
   case "$OMARCHY_AGENT_ID" in
@@ -179,8 +186,20 @@ omarchy_agent_launch_mode() {
   omp) printf '%s' "omp:--auto-approve" ;;
   ori) printf '%s' "ori:code" ;;
   pi) printf '%s' "pi:interactive" ;;
+  openclaw) printf '%s' "openclaw:tui" ;;
+  cursor-agent) printf '%s' "cursor-agent:--yolo,--trust" ;;
+  muse) printf '%s' "muse:--approval-mode=never" ;;
   *) return 1 ;;
   esac
+}
+
+# Anything at the wrapper's path other than the wrapper is the user's own
+# install, such as the symlink Cursor's installer leaves. A mise copy would only
+# shadow it, since the mise shims precede ~/.local/bin on PATH.
+omarchy_agent_user_install() {
+  local command_path="$HOME/.local/bin/$OMARCHY_AGENT_ID"
+  [[ -f $command_path && -x $command_path ]] || return 1
+  [[ -L $command_path ]] || ! grep -q '^mise use -g' "$command_path"
 }
 
 omarchy_agent_is_installed() {
@@ -192,8 +211,10 @@ omarchy_agent_is_installed() {
     omarchy_agent_package_on_path
   elif [[ $OMARCHY_AGENT_ID == "hermes" ]]; then
     omarchy-install-hermes-cli --check
+  elif [[ $OMARCHY_AGENT_ID == "openclaw" ]]; then
+    omarchy-install-openclaw-cli --check
   else
-    mise where "$OMARCHY_AGENT_PACKAGE" &>/dev/null
+    omarchy_agent_user_install || mise where "$OMARCHY_AGENT_PACKAGE" &>/dev/null
   fi
 }
 
@@ -207,7 +228,9 @@ omarchy_agent_install_only() {
     fi
   elif [[ $OMARCHY_AGENT_ID == "hermes" ]]; then
     omarchy-install-hermes-cli --now
+  elif [[ $OMARCHY_AGENT_ID == "openclaw" ]]; then
+    omarchy-install-openclaw-cli --now
   else
-    mise use -g "$OMARCHY_AGENT_PACKAGE"
+    omarchy_agent_user_install || mise use -g "$OMARCHY_AGENT_PACKAGE"
   fi
 }

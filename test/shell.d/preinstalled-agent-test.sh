@@ -93,10 +93,16 @@ try {
 
   const leaf = run('source "$OMARCHY_PATH/install/user/mise.sh"', {}, `
 omarchy-pkg-present() { return 1; }
+mise() {
+  [[ $* == "settings set upgrade.auto_prune false" ]] && return 0
+  printf 'unexpected mise %s\\n' "$*" >>"$TEST_LOG"
+  return 1
+}
 omarchy-mise-install() { printf 'stub %s\\n' "$*" >>"$TEST_LOG"; }
 omarchy-install-hermes-cli() { printf 'unexpected Hermes installer\\n' >>"$TEST_LOG"; return 1; }
 `)
   assertEqual(leaf.status, 0, 'user finalization tolerates missing core packages without downloads')
+  assert(!calls().includes('unexpected mise'), 'user finalization only changes the mise prune setting')
   assert(!calls().includes('stub codex') && !calls().includes('stub claude'), 'core tools have no lazy fallback in user finalization')
   assert(!calls().includes('unexpected Hermes installer') && !calls().includes('stub hermes'), 'user finalization never creates or probes a lazy Hermes installation')
   assert(calls().includes('stub crush\n') && calls().includes('stub github:OpenRouterLabs/ori-releases ori\n'), 'optional agent stubs retain existing behavior')

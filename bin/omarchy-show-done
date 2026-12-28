@@ -1,6 +1,7 @@
 #!/bin/bash
 
-# omarchy:summary=Compatibility wrapper for a successful workflow result
+# omarchy:summary=Compatibility wrapper for a workflow result
+# omarchy:args=[exit-code]
 # omarchy:hidden=true
 
-exec omarchy-show-result 0
+exec omarchy-show-result "${1:-0}"
