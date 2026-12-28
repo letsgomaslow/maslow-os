@@ -294,6 +294,62 @@ test('captureWindow: overlay restored when grim fails; redact and AT-SPI marks i
   assert.deepEqual(px(img, 100, 120), [...MARK_COLORS[1], 255]);
 });
 
+/** grim -T <id>: the window's own buffer at `bufScale` px per layout px, nothing composited over it. */
+function fakeToplevelGrim({ rect, bufScale = 2, fail = false, size = null } = {}) {
+  const calls = [];
+  const execFile = async (file, args, opts) => {
+    calls.push({ file, args, opts });
+    if (args[0] === '-T') {
+      if (fail) throw new Error('cannot find toplevel');
+      const [w, h] = size ?? [rect.w * bufScale, rect.h * bufScale];
+      return { stdout: ppm(page(w, h)) };
+    }
+    const g = args[args.indexOf('-g') + 1].match(/^(-?\d+),(-?\d+) (\d+)x(\d+)$/);
+    const s = Number(args[args.indexOf('-s') + 1]);
+    const t = args[args.indexOf('-t') + 1];
+    const w = Math.round(Number(g[3]) * s);
+    const h = Math.round(Number(g[4]) * s);
+    return { stdout: t === 'ppm' ? ppm(page(w, h)) : fakeJpeg(w, h) };
+  };
+  return { execFile, calls };
+}
+
+test('captureWindow by toplevel: grim -T, no overlay hide, covers not applied, redact applied, layout coordinates', async () => {
+  const log = [];
+  const g = fakeToplevelGrim({ rect: TARGET.rect });
+  const cover = { x: 100, y: 50, w: 800, h: 600 }; // a full-screen shell layer over the whole window
+  const pw = { x: 500, y: 400, w: 200, h: 30 };
+  const shot = await captureWindow({ ...TARGET, toplevel: '180004de' }, {
+    maxEdge: 1280, refuse: REFUSE, execFile: g.execFile, covers: [cover], redact: [pw], keepPixels: false,
+    hideOverlay: async () => (log.push('hide'), async () => log.push('show')),
+  });
+  assert.equal(g.calls.length, 1);
+  assert.deepEqual(g.calls[0].args, ['-T', '180004de', '-t', 'ppm', '-']);
+  assert.deepEqual(log, [], 'the overlay is not over a toplevel capture');
+  assert.deepEqual([shot.mime, shot.w, shot.h, shot.space], ['image/png', 1280, 960, 'layout']);
+  assert.deepEqual(toSpace(shot, { x: 640, y: 480 }), { x: 500, y: 350 });
+  assert.deepEqual(px(shot.img, 100, 300), [230, 230, 230, 255], 'the cover is not blacked out');
+  assert.deepEqual(px(shot.img, 700, 580), [0, 0, 0, 255], 'the password box is');
+});
+
+test('captureWindow by toplevel falls back to the screen capture, with covers, when grim -T fails or the size is not the window', async () => {
+  const cover = { x: 100, y: 50, w: 400, h: 600 };
+  for (const g of [fakeToplevelGrim({ rect: TARGET.rect, fail: true }), fakeToplevelGrim({ rect: TARGET.rect, size: [900, 300] })]) {
+    const shot = await captureWindow({ ...TARGET, toplevel: 'abc' }, { maxEdge: 1280, execFile: g.execFile, covers: [cover] });
+    assert.equal(g.calls.length, 2);
+    assert.deepEqual(g.calls[1].args, ['-g', '100,50 800x600', '-s', '1.6', '-t', 'ppm', '-']);
+    assert.deepEqual(px(shot.img, 100, 300), [0, 0, 0, 255], 'covers blacked out on the screen capture');
+    assert.deepEqual(px(shot.img, 1000, 300), [230, 230, 230, 255]);
+  }
+  // no handle, or one that is not hex: never -T
+  for (const toplevel of [undefined, '', '-o eDP-1', 'x'.repeat(40)]) {
+    const g = fakeToplevelGrim({ rect: TARGET.rect });
+    await captureWindow({ ...TARGET, toplevel }, { execFile: g.execFile });
+    assert.equal(g.calls.length, 1);
+    assert.equal(g.calls[0].args[0], '-g');
+  }
+});
+
 // ---------------------------------------------------------------- crops and dev shots
 
 test('cropAround: centred, clamped at the edges, mapped when pixels differ in size, null off-image', () => {

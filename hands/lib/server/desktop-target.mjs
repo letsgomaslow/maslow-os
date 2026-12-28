@@ -257,11 +257,17 @@ export function createDesktopOpener({ env = process.env, loadSettings, deps }) {
           if (!covers) {
             wide.imageNote = 'screenshot refused: layers';
           } else {
+            // 2026-12-28: the window's own buffer by its toplevel handle (Hyprland stableId), so a
+            // full-screen shell layer (the Voice orb) does not black it out; covers are for the
+            // fallback capture from the screen.
+            const sid = (hy?.clients ?? []).find((c) => c?.address === target.address)?.stableId;
+            const toplevel = typeof sid === 'string' && /^[0-9a-f]{1,16}$/i.test(sid) ? sid : null;
             try {
-              shot = await capture(target, {
+              shot = await capture({ ...target, toplevel }, {
                 maxEdge,
                 marks: som ? (g) => marksFromAtspi(nodes, g) : null,
-                redact: [...pw.rects, ...covers],
+                redact: pw.rects,
+                covers,
                 refuse: {
                   erpTitles: a.erpTitles, denyTitles: a.denyTitles,
                   denyClasses: [...new Set([...FLOOR_DENY_CLASSES, ...a.denyClasses])],

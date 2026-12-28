@@ -289,7 +289,7 @@ async function openDesk({ hy = deskHy(), atspi = null, granted, erpHosts, demoPi
       createInput: async () => ({ backend: 'fake', injecting: () => false, lastInjectAt: () => 0, expectedCursor: () => null, close: async () => {} }),
       atspi: () => atspi,
       captureWindow: async (target, o) => {
-        rec.captures.push({ target, redact: o.redact });
+        rec.captures.push({ target, redact: o.redact, covers: o.covers });
         return { mime: 'image/png', data: PNG, w: 400, h: 300, space: 'layout', origin: { x: target.rect.x, y: target.rect.y }, sx: 2, sy: 2, bytes: 10, marks: [] };
       },
       sleep: async () => {},
@@ -312,7 +312,27 @@ test('#5: floating windows and popups over the target are blacked out of the scr
   ], 'clipped to the target; the Hands overlay hides itself and is not counted');
   const { d, rec } = await openDesk({ hy: deskHy([pop, other], layers) });
   await d.observe({ look: true, imagesOk: { ok: true } });
-  assert.deepEqual(rec.captures[0].redact, [{ x: 700, y: 500, w: 200, h: 150 }, { x: 820, y: 50, w: 80, h: 90 }]);
+  // covers are blacked out only when the shot comes from the screen (perceive/capture.mjs)
+  assert.deepEqual(rec.captures[0].covers, [{ x: 700, y: 500, w: 200, h: 150 }, { x: 820, y: 50, w: 80, h: 90 }]);
+  assert.deepEqual(rec.captures[0].redact, [], 'no password boxes');
+});
+
+test('2026-12-28: the window is captured by its toplevel handle, so a full-screen shell layer does not black it out', async () => {
+  // Maslow Voice's orb is a full-screen Overlay layer (mostly transparent, input mask only): its
+  // whole rect is a cover. With the window's stableId the shot is of the window alone.
+  const layers = { 'eDP-1': { levels: { 3: [{ namespace: 'maslow-voice', x: 0, y: 0, w: 1920, h: 1080 }] } } };
+  const hy = deskHy([], layers);
+  hy.clients[0] = { ...hy.clients[0], stableId: '180004de' };
+  const { d, rec } = await openDesk({ hy });
+  await d.observe({ look: true, imagesOk: { ok: true } });
+  assert.equal(rec.captures[0].target.toplevel, '180004de');
+  assert.deepEqual(rec.captures[0].covers, [{ x: 100, y: 50, w: 800, h: 600 }], 'still passed for a fallback screen capture');
+  // a stableId that is not a hex handle is never put on grim's command line
+  const hy2 = deskHy([], layers);
+  hy2.clients[0] = { ...hy2.clients[0], stableId: '-g 0,0 1x1' };
+  const two = await openDesk({ hy: hy2 });
+  await two.d.observe({ look: true, imagesOk: { ok: true } });
+  assert.equal(two.rec.captures[0].target.toplevel, null);
 });
 
 test('#5/#13: an ERP Chrome --app window is recognised by its host; the mock ERP by its title', async () => {
