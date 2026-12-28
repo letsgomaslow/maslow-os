@@ -280,6 +280,44 @@ Item {
       wait(30)
     }
 
+    function test_orb_attached_hides_the_mic() {
+      // owner, 2026-12-27: the Maslow Voice orb is the voice; the mic never shows beside it
+      // the bridge is found only through the shell's registry (NO_SHELL_IPC=1 run.sh has none)
+      if (typeof IpcRegistry === "undefined") skip("no qs.Commons IpcRegistry (NO_SHELL_IPC)")
+      var hs = IpcRegistry.handlers, b = null
+      for (var i = 0; i < hs.length; i++) if (hs[i] && hs[i].target === "kiosk.hands-overlay/orb-bridge") b = hs[i].bridge
+      verify(b)
+      top.status("desktop", speechOn({ live: "off" }))
+      tryVerify(function() { return svc.micShown }, 1000)
+      // an orb patched before it could start Hands Live attaches too: its tap is Voice's, the mic stays
+      b.orbAttached = true
+      wait(50)
+      verify(svc.micShown, "older orb attached: the mic stays")
+      verify(mic.visible)
+      b.orbStartsLive = true
+      tryVerify(function() { return !svc.micShown }, 1000, "orb attached: no mic")
+      verify(svc.speechShown, "the voice is still on")
+      verify(!mic.visible)
+      compare(micRegion().width, 0, "out of the mask")
+      verify(!svc.winObj.visible, "idle, no mic: unmapped")
+      // Hands Live's spoken-yes card still shows with the orb (it is not the mic's)
+      top.status("desktop", speechOn({ live: "live", pending_confirm: { summary: "Just to check: send it?", expires_at: Date.now() + 20000 } }))
+      var card = top.findChild(svc.winObj, "liveConfirmCard")
+      tryVerify(function() { return card.visible && svc.winObj.visible }, 1500, "the confirmation card maps the window")
+      verify(!svc.micShown)
+      top.status("desktop", speechOn({ live: "live" }))
+      tryVerify(function() { return !card.visible }, 1500)
+      // a run on: still no mic
+      top.ui({ run: "r-55555555", mode: "do", phase: "working", step: { n: 1, say: "Opening Quotes" } })
+      wait(30)
+      verify(svc.shown && !svc.micShown, "working: the bar, no mic")
+      top.ui({ run: "r-55555555", mode: "do", phase: "idle", step: null })
+      // detached: the mic is back
+      b.orbAttached = false
+      tryVerify(function() { return svc.micShown }, 1000, "orb gone: the mic is back")
+      b.orbStartsLive = false
+    }
+
     // sorted last: the engine goes away
     function test_zz_engine_gone() {
       top.status("desktop", speechOn({}))

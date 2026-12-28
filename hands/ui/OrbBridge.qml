@@ -26,6 +26,11 @@ QtObject {
   property bool silent: false
   /** Hands Live: status.speech.live from Service.qml, '' when the engine has none here. */
   property string liveState: ""
+  /**
+   * Service.qml's desktop gate (status.json profile "desktop", the Omarchy kiosk flag known absent):
+   * only then may the attached orb start a Hands Live session (owner, 2026-12-27). Never on a kiosk.
+   */
+  property bool desktop: false
 
   // ---------------------------------------------------------------- read
   readonly property int api: P.ORB_BRIDGE_API
@@ -36,6 +41,12 @@ QtObject {
 
   // ---------------------------------------------------------------- set by the orb
   property bool orbAttached: false
+  /**
+   * The attached orb starts Hands Live with a tap (its OrbStage sends live("start")). An orb patched
+   * before that attaches all the same but leaves the tap to Voice's own session, so Service.qml hides
+   * the mic only when this is set too: an older orb beside a newer overlay keeps the mic.
+   */
+  property bool orbStartsLive: false
   /** A subset of ["question", "result", "stopped", "failed"]; anything else is dropped. */
   property var orbClaims: []
   /** {x, y, w, h}, the orb's centred stage area to keep clear (screen px), or null. */
@@ -75,13 +86,15 @@ QtObject {
   function stop() { return runOp(P.stop(ui.run, false)) }
 
   /**
-   * Hands Live (WIRING.md 6): pause, resume or end the session; only where it exists. The orb never
-   * starts one (voice-wire review #2): a paid realtime session opens only from the Hands mic's tap.
+   * Hands Live (WIRING.md 6): start, pause, resume or end the session; only where it exists. The orb
+   * is the voice on a desktop (owner, 2026-12-27: the orb, never the mic, fronts Hands Live), so an
+   * attached orb may start one there. Anywhere else (a kiosk, the kiosk flag set or unknown, voice.json
+   * not "desktop") the start is refused as before (voice-wire review #2: ORB_NO_START).
    */
   function live(action) {
     if (!connected) return { ok: false, code: "NOT_CONNECTED" }
     if (liveState === "") return { ok: false, code: "NO_LIVE" }
-    if (action === "start") return { ok: false, code: "ORB_NO_START" }
+    if (action === "start" && !(orbAttached && desktop === true && profile === "desktop")) return { ok: false, code: "ORB_NO_START" }
     var req = P.live(action)
     if (!req) return { ok: false, code: "BAD_ACTION" }
     return go(req)

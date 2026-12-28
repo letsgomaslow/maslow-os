@@ -80,6 +80,30 @@ export function termsFor(brain) {
 }
 
 /**
+ * The owner's desktop terms (onboarding 2026-12-27): Hub's DESKTOP_TERMS, the same rules worded for one
+ * person's own computer, behind a new version. A draft until the owner signs it off: while
+ * DESKTOP_TERMS_ENABLED is false (here and in Hub's hands.py) the owner is checked against BRAIN_TERMS
+ * as before. Staff sessions always use BRAIN_TERMS.
+ */
+export const DESKTOP_TERMS_ENABLED = false;
+export const DESKTOP_BRAIN_TERMS = Object.freeze({
+  'claude-code': Object.freeze({ version: '2026-12-27-desktop', url: 'https://code.claude.com/docs/en/legal-and-compliance' }),
+  codex: Object.freeze({ version: '2026-12-27-desktop', url: 'https://openai.com/policies/row-terms-of-use/' }),
+});
+
+/**
+ * termsFor() for the owner audience: the desktop terms once enabled, else the kiosk ones.
+ * @param {string} brain
+ * @param {boolean} [enabled]
+ */
+export function ownerTermsFor(brain, enabled = DESKTOP_TERMS_ENABLED) {
+  if (!enabled) return termsFor(brain);
+  const t = DESKTOP_BRAIN_TERMS[brain];
+  if (!t) return null;
+  return { termsVersion: t.version, termsUrlHash: createHash('sha256').update(t.url).digest('hex') };
+}
+
+/**
  * Whether brain-terms.jsonl text holds an acceptance by this operator for this
  * brain with the current version and URL hash.
  * @param {string} jsonl
@@ -106,9 +130,10 @@ export function termsAccepted(jsonl, operator, brain) {
  * anyone counts. Hub's terms screen writes the operator it was given (the owner's name or `owner`).
  * @param {string} jsonl
  * @param {string} brain
+ * @param {boolean} [enabled]  DESKTOP_TERMS_ENABLED (tests pass both)
  */
-export function ownerTermsAccepted(jsonl, brain) {
-  const want = termsFor(brain);
+export function ownerTermsAccepted(jsonl, brain, enabled = DESKTOP_TERMS_ENABLED) {
+  const want = ownerTermsFor(brain, enabled);
   if (!want) return false;
   return String(jsonl).split('\n').some((line) => {
     let e;
@@ -172,8 +197,9 @@ export function createRouter({ loadSettings, deps = {} }) {
   };
   const baseState = () => ({ audience: base(), operator: null, provider: null, since: clock.now() });
 
-  /** @type {RouterState} */
-  let state = { audience: 'public', operator: null, provider: null, since: clock.now() };
+  /** @type {RouterState} The profile's audience from the start (onboarding 2026-12-27): status never
+   * flashes `public` on a desktop before start(). base() fails closed to public. */
+  let state = baseState();
   /** Staff session extras: operator dir and the long-lived subscription provider. */
   let staff = null; // {dir, ino, dev, provider:null|Provider}
   /** Owner extras, made at the first subscription run: as staff, plus the row the CLI was started with. */
@@ -304,7 +330,8 @@ export function createRouter({ loadSettings, deps = {} }) {
     if (reason === 'restart' || reason === 'shutdown' || next.audience !== 'owner') await endOwner();
     if (was === 'staff') lastSignOut = { reason, at: new Date(clock.now()).toISOString() };
     state = next;
-    if (was !== state.audience) changed();
+    // a restart always reports its audience, even when the router already started in it
+    if (was !== state.audience || reason === 'restart') changed();
     return { ...state, reason };
   }
 

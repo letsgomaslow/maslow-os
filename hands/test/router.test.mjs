@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, rmSync, readdirSync, statSync, existsSync, writ
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { createRouter, termsFor, termsAccepted, ownerTermsAccepted, memAvailableMb, SUBSCRIPTION_STAFF_ONLY, FALLBACK_REASONS, ownerBrainDir } from '../lib/providers/router.mjs';
+import { createRouter, termsFor, termsAccepted, ownerTermsAccepted, ownerTermsFor, BRAIN_TERMS, DESKTOP_BRAIN_TERMS, DESKTOP_TERMS_ENABLED, memAvailableMb, SUBSCRIPTION_STAFF_ONLY, FALLBACK_REASONS, ownerBrainDir } from '../lib/providers/router.mjs';
 import { createProvider } from '../lib/providers/index.mjs';
 import { STAFF_IDLE_S, STAFF_MAX_S } from '../lib/protocol.mjs';
 
@@ -456,6 +456,21 @@ test('owner: a desktop boots into owner; claude-code runs with no sign-in timer,
   s.cleanup();
 });
 
+test('the router starts in the profile\'s audience: never a public moment on a desktop before start()', async () => {
+  const s = ownerSetup();
+  assert.equal(s.router.state().audience, 'owner');
+  assert.deepEqual(s.changes, [], 'no public-to-owner change: it was owner from the start');
+  await s.router.start();
+  assert.deepEqual(s.changes.map((c) => c.audience), ['owner'], 'start still reports its audience');
+  s.cleanup();
+  const k = setup();
+  assert.equal(k.router.state().audience, 'public', 'a kiosk starts public as before');
+  k.cleanup();
+  const broken = setup({ extra: { profile: () => { throw new Error('unreadable'); } } });
+  assert.equal(broken.router.state().audience, 'public', 'a profile that cannot be read fails closed');
+  broken.cleanup();
+});
+
 test('owner: a brain dir that is a symlink or open to others is never used (the backup takes the run)', async () => {
   for (const bad of ['symlink', 'mode']) {
     const s = ownerSetup();
@@ -626,4 +641,25 @@ test('ownerTermsAccepted: anyone\'s acceptance of the current terms for that bra
   assert.equal(ownerTermsAccepted(JSON.stringify({ brain: 'claude-code', ...termsFor('claude-code') }), 'claude-code'), false, 'an entry names who accepted');
   assert.equal(ownerTermsAccepted('not json\n', 'claude-code'), false);
   assert.equal(ownerTermsAccepted(termsLine('a', 'openrouter'), 'openrouter'), false);
+});
+
+test('desktop terms (draft): off by default, so an owner\'s acceptance of the kiosk terms still counts', () => {
+  assert.equal(DESKTOP_TERMS_ENABLED, false, 'owner sign-off pending: ship it disabled');
+  const kioskLine = termsLine('Rakesh', 'claude-code');
+  const deskLine = JSON.stringify({ ts: 'now', operator: 'Rakesh', brain: 'claude-code', ...ownerTermsFor('claude-code', true) });
+  assert.deepEqual(ownerTermsFor('claude-code'), termsFor('claude-code'));
+  assert.equal(ownerTermsAccepted(kioskLine, 'claude-code'), true);
+  assert.equal(ownerTermsAccepted(deskLine, 'claude-code'), false, 'disabled: the draft version is not the one in force');
+  // turned on, the owner accepts once more, and only the desktop version counts
+  assert.equal(ownerTermsAccepted(kioskLine, 'claude-code', true), false);
+  assert.equal(ownerTermsAccepted(deskLine, 'claude-code', true), true);
+  assert.equal(ownerTermsAccepted(deskLine, 'codex', true), false, 'per brain');
+  assert.equal(ownerTermsFor('openrouter', true), null);
+  for (const brain of Object.keys(BRAIN_TERMS)) {
+    assert.notEqual(DESKTOP_BRAIN_TERMS[brain].version, BRAIN_TERMS[brain].version, brain);
+    assert.equal(DESKTOP_BRAIN_TERMS[brain].url, BRAIN_TERMS[brain].url, brain);
+  }
+  // staff sessions keep the kiosk terms whatever the flag
+  assert.equal(termsAccepted(deskLine, 'Rakesh', 'claude-code'), false);
+  assert.equal(termsAccepted(kioskLine, 'Rakesh', 'claude-code'), true);
 });
