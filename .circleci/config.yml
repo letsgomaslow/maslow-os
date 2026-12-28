@@ -1,0 +1,256 @@
+# Maslow OS CI on CircleCI (GitHub-hosted Actions runners are not available to
+# the letsgomaslow org, so .github/workflows/* never runs).
+#
+# Two workflows, selected by the pipeline parameter `upstream_task`:
+#   none (every push and pull request)  workflow `maslow`: brand, source, upstream-sync-tool
+#   mirror | sync | evaluate            workflow `upstream-sync`, only on `main`, only
+#                                        from a scheduled trigger the owner configures
+# See docs/upstream-sync-automation.md ("CircleCI setup").
+#
+# The `source` job, .circleci/arch-container and .circleci/arch-source.sh are
+# the same as on `main`. `main` also has a `hands` job, for Maslow Hands, which
+# is not in this branch. When the two meet, .circleci/config.yml conflicts:
+# keep this file, take `main`'s `source` job if it has changed since, and add
+# `main`'s `hands` job and its `- hands` line under workflows.maslow.jobs.
+#
+# The `maslow` workflow uses no secrets or contexts. Only the `upstream-sync` job
+# uses the `maslow-upstream-sync` context, which holds the bot token and which
+# the owner restricts to `main` (see the docs).
+version: 2.1
+
+parameters:
+  upstream_task:
+    type: enum
+    enum: [none, mirror, sync, evaluate]
+    default: none
+    description: Set by a scheduled trigger to run one upstream sync task instead of CI.
+  upstream_dry_run:
+    type: boolean
+    default: false
+    description: Print what the upstream sync task would do without pushing or touching PRs.
+
+jobs:
+  brand:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Validate Maslow OS brand and assets
+          command: ./test/maslow-brand
+
+  # The source suite targets Maslow OS (Arch), so it runs in the pinned Arch
+  # image maslow-hub's CI uses rather than Ubuntu: gawk, ImageMagick 7
+  # `magick`, Lua, Node and Python 3.14 as Maslow OS ships them. The checkout
+  # is root-owned (as the packaged tree is) and the tests run as an ordinary
+  # user; .circleci/arch-source.sh does that setup. The container runs on a
+  # machine (VM) so its user may create namespaces (.circleci/arch-container).
+  source:
+    machine:
+      image: ubuntu-2404:2026.11.1
+    resource_class: medium
+    environment:
+      ARCH_IMAGE: archlinux:base-20261206.0.635019
+      OMARCHY_PKGS_PATH: /opt/fixtures/maslow-os-pkgs
+      OMARCHY_ISO_PATH: /opt/fixtures/maslow-os-iso
+      MASLOW_VOICE_PYTHON: /opt/maslow-voice-venv/bin/python
+    steps:
+      - checkout
+      - run:
+          name: Start the Arch container
+          command: .circleci/arch-container start
+      - run:
+          name: Install test tools
+          command: |
+            .circleci/arch-container run '
+              # pacman 7 drops to a download user inside a sandbox; neither is
+              # needed in a throwaway CI container.
+              sed -i -e "s/^DownloadUser/#DownloadUser/" \
+                -e "s/^#DisableSandboxFilesystem/DisableSandboxFilesystem/" \
+                -e "s/^#DisableSandboxSyscalls/DisableSandboxSyscalls/" /etc/pacman.conf
+              pacman -Syu --noconfirm --needed \
+                git openssh gawk bc diffutils desktop-file-utils file findutils \
+                fontconfig ttf-jetbrains-mono glib2 imagemagick iproute2 jq \
+                libxkbcommon lua moreutils nodejs procps-ng python ripgrep rsync \
+                shadow sudo util-linux which qt6-declarative \
+                uv portaudio libsndfile
+              # Maslow OS desktops run en_US.UTF-8; theme-install-guards-test
+              # checks the theme-name allowlist under it.
+              echo "en_US.UTF-8 UTF-8" >/etc/locale.gen
+              locale-gen
+              locale -a'
+      - run:
+          name: Copy the checkout to a root-owned tree
+          # Root-owned and 0755 all the way up to /, which omarchy-plymouth-set
+          # requires of a tree it publishes from.
+          command: |
+            .circleci/arch-container run '
+              umask 022
+              install -d -m 0755 /opt/maslow-os
+              cp -a /src/. /opt/maslow-os/
+              chown -R root:root /opt/maslow-os
+              chmod -R go-w /opt/maslow-os
+              git config --global --add safe.directory /opt/maslow-os
+              git -C /opt/maslow-os log --oneline -1'
+      - run:
+          name: Check out downstream package and installer fixtures
+          command: |
+            .circleci/arch-container run '
+              git clone --depth 1 --branch maslow \
+                https://github.com/letsgomaslow/maslow-os-pkgs.git "$OMARCHY_PKGS_PATH"
+              git clone --depth 1 --branch maslow \
+                https://github.com/letsgomaslow/maslow-os-iso.git "$OMARCHY_ISO_PATH"'
+      - run:
+          name: Build the pinned Voice Python environment
+          # As the maslow-voice package builds its venv: Arch's python, the
+          # hash-locked voice/requirements.lock, no downloaded interpreters.
+          command: |
+            .circleci/arch-container run '
+              venv=${MASLOW_VOICE_PYTHON%/bin/python}
+              uv venv --clear --python /usr/bin/python "$venv"
+              UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never uv pip install \
+                --python "$MASLOW_VOICE_PYTHON" --require-hashes \
+                -r /opt/maslow-os/voice/requirements.lock
+              chmod -R go-w "$venv"'
+      - run:
+          name: Run source tests with Linux Bash 5
+          no_output_timeout: 20m
+          command: .circleci/arch-container run 'bash /opt/maslow-os/.circleci/arch-source.sh'
+
+  upstream-sync-tool:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Unit-test the upstream sync classifier and decision logic
+          command: python3 -m unittest discover -s .github/scripts -v
+      - run:
+          name: Fetch upstream Omarchy quattro (read-only, public)
+          command: |
+            for i in 1 2 3; do
+              git fetch --no-tags --depth 1 https://github.com/omacom/omarchy.git \
+                +refs/heads/quattro:refs/remotes/upstream/quattro && exit 0
+              sleep 10
+            done
+            exit 1
+      - run:
+          name: Check the paths map against upstream (names and content, strict)
+          command: |
+            python3 .github/scripts/upstream_sync.py check-map \
+              --upstream upstream/quattro --boot-report --content-report --strict
+
+  upstream-sync:
+    parameters:
+      task:
+        type: string
+        description: mirror, sync or evaluate
+    docker:
+      - image: cimg/python:3.12
+    resource_class: small
+    environment:
+      UPSTREAM_URL: https://github.com/omacom/omarchy.git
+      GH_VERSION: 2.102.0
+      GH_SHA256: bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386
+    steps:
+      # Every step of a job that uses a context sees its variables, so the steps
+      # that need no token start by dropping them, and the token is never echoed.
+      # The script and this config come from `main` (scheduled pipeline); the
+      # upstream code is only read as git data and never executed.
+      - run:
+          name: Stop here unless MASLOW_UPSTREAM_SYNC enables << parameters.task >>
+          command: |
+            mode="${MASLOW_UPSTREAM_SYNC:-off}"
+            case "<< parameters.task >>:$mode" in
+              mirror:mirror|mirror:pr|mirror:auto|sync:pr|sync:auto|evaluate:pr|evaluate:auto) ;;
+              *)
+                echo "MASLOW_UPSTREAM_SYNC does not enable << parameters.task >>; nothing to do"
+                circleci-agent step halt
+                ;;
+            esac
+      - checkout
+      - run:
+          name: Prepare git without credentials, fetch upstream and the mirror
+          command: |
+            unset MASLOW_SYNC_TOKEN MASLOW_SYNC_APP_KEY ANTHROPIC_API_KEY GH_TOKEN
+            set -euo pipefail
+            git remote set-url origin https://github.com/letsgomaslow/maslow-os.git
+            git config --local --unset-all http.https://github.com/.extraheader || true
+            git remote add upstream "$UPSTREAM_URL"
+            git fetch --no-tags upstream +refs/heads/quattro:refs/remotes/upstream/quattro \
+              '+refs/tags/v*:refs/tags/upstream/v*'
+            git fetch --no-tags origin +refs/heads/quattro:refs/remotes/origin/quattro \
+              +refs/heads/maslow:refs/remotes/origin/maslow +refs/heads/main:refs/remotes/origin/main
+      - run:
+          name: Install the GitHub CLI (pinned, checksum verified)
+          command: |
+            unset MASLOW_SYNC_TOKEN MASLOW_SYNC_APP_KEY ANTHROPIC_API_KEY GH_TOKEN
+            set -euo pipefail
+            curl -fsSL -o /tmp/gh.tgz \
+              "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
+            echo "${GH_SHA256}  /tmp/gh.tgz" | sha256sum -c -
+            sudo tar -xzf /tmp/gh.tgz -C /usr/local --strip-components 1 "gh_${GH_VERSION}_linux_amd64/bin/gh"
+            gh --version
+      - run:
+          name: Require GitHub Actions to be disabled (or every upstream workflow disabled)
+          command: |
+            unset ANTHROPIC_API_KEY
+            set -uo pipefail
+            # A dry run only reports; a real run stops here until the owner has acted.
+            python3 .github/scripts/upstream_sync.py check-actions --repo letsgomaslow/maslow-os \
+              || << pipeline.parameters.upstream_dry_run >>
+      - run:
+          name: Run upstream task << parameters.task >>
+          command: |
+            set -euo pipefail
+            export MASLOW_UPSTREAM_SYNC="${MASLOW_UPSTREAM_SYNC:-off}"
+            dry=()
+            if << pipeline.parameters.upstream_dry_run >>; then dry=(--dry-run); fi
+            sync=(python3 .github/scripts/upstream_sync.py "${dry[@]}")
+            repo=(--repo letsgomaslow/maslow-os)
+            # In a dry run origin/quattro was not moved, so sync reads upstream directly.
+            upstream_ref=origin/quattro
+            (( ${#dry[@]} )) && upstream_ref=upstream/quattro
+            case "<< parameters.task >>" in
+              mirror)
+                "${sync[@]}" mirror "${repo[@]}"
+                if python3 .github/scripts/upstream_sync.py new-tag \
+                     --upstream upstream/quattro --main origin/main --maslow origin/maslow; then
+                  "${sync[@]}" sync "${repo[@]}" --upstream "$upstream_ref"
+                fi
+                ;;
+              sync)
+                "${sync[@]}" mirror "${repo[@]}"
+                "${sync[@]}" sync "${repo[@]}" --upstream "$upstream_ref"
+                ;;
+              evaluate)
+                "${sync[@]}" evaluate "${repo[@]}"
+                ;;
+              *)
+                echo "unknown upstream_task << parameters.task >>" >&2
+                exit 1
+                ;;
+            esac
+
+workflows:
+  maslow:
+    when:
+      equal: [none, << pipeline.parameters.upstream_task >>]
+    jobs:
+      - brand
+      - source
+      - upstream-sync-tool
+
+  upstream-sync:
+    when:
+      and:
+        - not:
+            equal: [none, << pipeline.parameters.upstream_task >>]
+        - equal: [main, << pipeline.git.branch >>]
+    jobs:
+      - upstream-sync:
+          name: upstream-<< pipeline.parameters.upstream_task >>
+          task: << pipeline.parameters.upstream_task >>
+          context: maslow-upstream-sync
