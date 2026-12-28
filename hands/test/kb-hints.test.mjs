@@ -49,7 +49,9 @@ test('hintsFor: native class exact, case-insensitive, prefix (longest wins), fal
   assert.equal(hintsFor({ cls: 'pinta' }, { desktopApps }).label, 'Pinta');
   assert.equal(hintsFor({ cls: 'chrome-excalidraw.com__-Default' }, { desktopApps }).label, 'Excalidraw');
   assert.equal(hintsFor({ cls: 'chrome-claude.ai__x-Default' }, { desktopApps }).label, 'Chrome app');
-  assert.deepEqual(hintsFor({ cls: 'org.example.Thing' }, { desktopApps }), { label: 'org.example.Thing', hints: '' });
+  assert.deepEqual(hintsFor({ cls: 'org.example.Thing' }, { desktopApps }), { label: 'Thing', hints: '' });
+  // a reverse-DNS class reads as its last part, so cards say "Click in Claude?"
+  assert.equal(hintsFor({ cls: 'com.anthropic.Claude' }, { desktopApps }).label, 'Claude');
   assert.deepEqual(hintsFor({}, { desktopApps }), { label: '', hints: '' });
   assert.deepEqual(hintsFor({ cls: 'web:https://www.canva.com' }, { desktopApps: { 'web:https://www.canva.com': { label: 'C', hints: 'h' } } }),
     { label: 'web:www.canva.com', hints: '' }, 'a web: key never matches as a class (the label is the safeText\'d class)');

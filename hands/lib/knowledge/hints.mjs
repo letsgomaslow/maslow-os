@@ -11,7 +11,7 @@
 
 import * as nodeFs from 'node:fs';
 import { configPath } from '../paths.mjs';
-import { safeText, hostOf } from '../log.mjs';
+import { safeText, hostOf, friendlyClass } from '../log.mjs';
 
 /** Same cap as prompt.mjs MAX_HINTS_CHARS (lanes may not import prompt.mjs). */
 export const HINTS_MAX = 600;
@@ -53,7 +53,7 @@ export function validDesktopApps(raw) {
  * Label and hints for a target.
  * @param {{origin?:string|null, cls?:string|null}} target  origin: 'https://host[:port]' (web); cls: window class (native)
  * @param {{apps?:object, desktopApps?:object}} [sources]  apps: parsed config/apps.json; desktopApps: loadDesktopApps()
- * @returns {{label:string, hints:string}}  label falls back to the host or the class; hints may be ''.
+ * @returns {{label:string, hints:string}}  label falls back to the host or the class as a person reads it; hints may be ''.
  */
 export function hintsFor({ origin, cls } = {}, { apps = {}, desktopApps = {} } = {}) {
   const pick = (label, hints, fallback) => ({
@@ -69,7 +69,7 @@ export function hintsFor({ origin, cls } = {}, { apps = {}, desktopApps = {} } =
   }
   if (typeof cls === 'string' && cls) {
     const d = classEntry(cls, desktopApps);
-    return pick(d?.label, d?.hints, cls);
+    return pick(d?.label, d?.hints, friendlyClass(cls));
   }
   return { label: '', hints: '' };
 }
