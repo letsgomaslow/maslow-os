@@ -235,23 +235,32 @@ export function grimArgs(r, s, fmt, quality = 70) {
   return argv;
 }
 
+/** A Hyprland window `stableId`, which is its ext-foreign-toplevel identifier (grim -T). */
+const TOPLEVEL_RE = /^[0-9a-f]{1,16}$/i;
+/** How far a toplevel capture's aspect may differ from the window rect's before it is not trusted. */
+const TOPLEVEL_ASPECT_TOLERANCE = 0.02;
+
 /**
- * Screenshot of one desktop window by its layout rect (layout px space).
+ * Screenshot of one desktop window (layout px space).
  *
- * The overlay is asked to hide first (`hideOverlay()` may return a restore
- * function) because `grim -g` captures whatever is on screen. `marks`
- * follows captureChrome, with geometry `{rect, scale, w, h}`, so
- * `(g) => marksFromAtspi(nodes, g)` works as is. `redact` rects are layout px.
- * `refuse.password` (an AT-SPI password box with text) refuses the capture.
+ * With `target.toplevel` (the window's Hyprland `stableId`) the window itself is captured
+ * (`grim -T`): nothing composited over it is in the pixels, so `covers` are not needed and the
+ * overlay is not hidden (2026-12-28: Maslow Voice's orb is a full-screen Overlay layer, mostly
+ * transparent; as a cover it blacked out every window). If that fails, or the image is not the
+ * window's shape, the window's rect is captured from the screen (`grim -g`), with the overlay asked
+ * to hide first (`hideOverlay()` may return a restore function) and `covers` blacked out.
+ * `marks` follows captureChrome, with geometry `{rect, scale, w, h}`, so
+ * `(g) => marksFromAtspi(nodes, g)` works as is. `redact` rects (always blacked out) and `covers`
+ * are layout px. `refuse.password` (an AT-SPI password box with text) refuses the capture.
  * Pixels are kept by default (PPM, then PNG) so the click check can crop.
  *
- * @param {{rect:{x:number,y:number,w:number,h:number}, cls?:string, title?:string}} target
- * @param {{maxEdge?:number, marks?:any, redact?:object[], refuse?:object, execFile?:Function,
+ * @param {{rect:{x:number,y:number,w:number,h:number}, cls?:string, title?:string, toplevel?:string|null}} target
+ * @param {{maxEdge?:number, marks?:any, redact?:object[], covers?:object[], refuse?:object, execFile?:Function,
  *          hideOverlay?:Function, keepPixels?:boolean, quality?:number, maxBytes?:number, grim?:string}} opts
  * @returns {Promise<Shot>}
  */
 export async function captureWindow(target, {
-  maxEdge, marks = null, redact = [], refuse = {}, execFile = defaultExecFile, hideOverlay = null,
+  maxEdge, marks = null, redact = [], covers = [], refuse = {}, execFile = defaultExecFile, hideOverlay = null,
   keepPixels = true, quality = 70, maxBytes = MAX_IMAGE_BYTES, grim = 'grim',
 } = {}) {
   const why = windowRefusal(target, refuse);
@@ -260,6 +269,31 @@ export async function captureWindow(target, {
   if (!r0 || ![r0.x, r0.y, r0.w, r0.h].every(Number.isFinite) || !(r0.w >= 1 && r0.h >= 1)) throw refused('no_rect');
   const rect = { x: Math.round(r0.x), y: Math.round(r0.y), w: Math.round(r0.w), h: Math.round(r0.h) };
   const edge = clampMaxEdge(maxEdge);
+
+  if (typeof target.toplevel === 'string' && TOPLEVEL_RE.test(target.toplevel)) {
+    let raw = null;
+    try {
+      raw = parsePpm(await runGrim(execFile, grim, ['-T', target.toplevel, '-t', 'ppm', '-']));
+    } catch {
+      raw = null; // the handle is gone or the compositor cannot: capture from the screen
+    }
+    const want = rect.w / rect.h;
+    if (raw && raw.w > 0 && raw.h > 0 && Math.abs(raw.w / raw.h - want) / want <= TOPLEVEL_ASPECT_TOLERANCE) {
+      const kx = raw.w / rect.w;
+      const ky = raw.h / rect.h;
+      redactInto(raw, redact, (x, y) => ({ x: Math.floor((x - rect.x) * kx), y: Math.floor((y - rect.y) * ky) }));
+      const { png, w, h, plain, list } = finishDecoded(raw, {
+        edge, marks, plannedScale: Math.min(1, edge / Math.max(raw.w, raw.h)) * kx, maxBytes,
+        geomOf: (w2, h2) => ({ rect: { ...rect }, scale: w2 / rect.w, w: w2, h: h2 }),
+      });
+      return withPixels({
+        mime: 'image/png', data: png.toString('base64'), w, h, space: 'layout', origin: { x: rect.x, y: rect.y },
+        sx: round4(rect.w / w), sy: round4(rect.h / h), bytes: png.length, ...(list ? { marks: list } : {}),
+      }, plain);
+    }
+  }
+  redact = [...(redact ?? []), ...(covers ?? [])];
+
   let s = Math.min(2, edge / Math.max(rect.w, rect.h));
   const decode = marks != null || (redact?.length ?? 0) > 0 || keepPixels;
 

@@ -44,6 +44,10 @@ import "Protocol.js" as P
 // only the 64 px mic in the mask; the reserved rects are still subtracted last. On a kiosk the mic
 // never shows, status.json is not read and everything below is exactly as before.
 //
+// The orb is the voice (owner, 2026-12-27): while a patched orb is attached the mic never shows; the
+// orb's tap starts, pauses or ends Hands Live through OrbBridge (desktop only), and the
+// confirmation card below still shows.
+//
 // Hands Live (kiosk/hands/lib/speech/WIRING.md 6): when status.speech.live is there (the engine
 // has the realtime voice on this computer), a tap on the mic sends {op:"live"} start, pause or
 // resume, a double tap `end` (or stops the task while the session is off), and a hold is
@@ -103,6 +107,7 @@ Item {
     hands: link
     silent: root.silent
     liveState: root.liveState
+    desktop: root.statusProfile === "desktop" && root.kioskFlag === false
     onSent: function(req) {
       if (req.op === "pause") { root.pauseSentAt = Date.now(); root.pauseReqId = req.id; pointers.freezeAll() }
       else if (req.op === "stop") root.stoppingRun = req.run
@@ -341,9 +346,15 @@ Item {
 
   /** The engine's speech block: the live one on `ui` when it sends one, else status.json's. */
   readonly property var speech: ui.speech ? ui.speech : statusSpeech
-  /** Never while an Allow/Cancel card asks (that answer is touch-only, on the card). */
-  readonly property bool micShown: link.connected && !link.fixture && !silent
-                                   && P.micAllowed(statusProfile, kioskFlag, speech)
+  /** The voice is on here (desktop profile, kiosk flag absent, speech on, the engine talking to us). */
+  readonly property bool speechShown: link.connected && !link.fixture && !silent
+                                      && P.micAllowed(statusProfile, kioskFlag, speech)
+  /**
+   * Never while an Allow/Cancel card asks (that answer is touch-only, on the card), and never while a
+   * patched orb that starts Hands Live is attached: the orb is the voice then (owner, 2026-12-27), its
+   * tap starts the session. An older orb (attached, no orbStartsLive) leaves the mic where it was.
+   */
+  readonly property bool micShown: speechShown && !(orbBridge.orbAttached && orbBridge.orbStartsLive)
                                    && !(shownCard && shownCard.kind === "confirm")
   /** The bar draws and is in the mask, as it always was, unless the window is up for the mic alone. */
   readonly property bool barOn: shown || !micShown
@@ -417,10 +428,11 @@ Item {
   property real nowMs: Date.now()
   Timer {
     interval: 1000; repeat: true; triggeredOnStart: true
-    running: root.micShown && !!root.speech && !!root.speech.pending_confirm
+    running: root.speechShown && !!root.speech && !!root.speech.pending_confirm
     onTriggered: root.nowMs = Date.now()
   }
-  readonly property var confirmCard: root.micShown ? P.confirmCard(root.speech, root.nowMs) : null
+  // Also with the orb attached (no mic): the spoken yes is the same, so is what it would do.
+  readonly property var confirmCard: root.speechShown ? P.confirmCard(root.speech, root.nowMs) : null
 
   // "Heard: …" and an error show for a while after they change, then the line goes.
   readonly property string speechKey: speech ? speech.state + "|" + (speech.heard || "") + "|" + (speech.error || "") + "|" + (speech.live || "") : ""
@@ -490,6 +502,45 @@ Item {
     onTriggered: link.sendReserved(P.reservedFor(root.sw, root.sh, geo.orbRect))
   }
 
+  // --- the Voice orb's areas (2026-12-28) ---------------------------------------------
+  // The patched orb's layer is full-screen and mostly see-through; the orb puts what of it it draws
+  // and takes input in on the bridge (orbAreas). Passed to the engine as `ui {voice}` so Hands'
+  // press check refuses only that: on a desktop only (the bridge's desktop gate: status.json
+  // desktop, the kiosk flag known absent), only while the orb's report is fresh, again every
+  // VOICE_AREAS_REPEAT_MS. Anything else is said once as null, and the engine keeps the whole
+  // layer covering (as it does with no word at all).
+  property string voiceSentText: "null"
+  property real voiceSentAt: 0
+  function voiceAreasNow() {
+    if (!orbBridge.orbAttached || orbBridge.desktop !== true) return null
+    if (Date.now() - orbBridge.orbAreasAt > P.VOICE_AREAS_STALE_MS) return null
+    return P.cleanVoiceAreas(orbBridge.orbAreas)
+  }
+  function sendVoice() {
+    if (!link.connected) return
+    var a = voiceAreasNow()
+    var t = JSON.stringify(a)
+    var now = Date.now()
+    if (t === voiceSentText && (a === null || now - voiceSentAt < P.VOICE_AREAS_REPEAT_MS)) return
+    if (link.send(P.voiceNotice(a))) { voiceSentText = t; voiceSentAt = now }
+  }
+  Connections {
+    target: orbBridge
+    function onOrbAreasChanged() { root.sendVoice() }
+    function onOrbAttachedChanged() { root.sendVoice() }
+    function onDesktopChanged() { root.sendVoice() }
+  }
+  // A new engine connection starts with no areas (runs.mjs overlayDefaults).
+  Connections {
+    target: link
+    function onConnectedChanged() { root.voiceSentText = "null"; root.sendVoice() }
+  }
+  Timer {
+    interval: 250; repeat: true
+    running: link.connected && (orbBridge.orbAreas !== null || root.voiceSentText !== "null")
+    onTriggered: root.sendVoice()
+  }
+
   // --- glass keyboard rect --------------------------------------------------------
   property var kbState: null
   property bool kbShown: true    // until known: keep the keyboard reachable
@@ -544,7 +595,7 @@ Item {
   // --- the window --------------------------------------------------------------------
   PanelWindow {
     id: win
-    visible: root.shown || root.micShown
+    visible: root.shown || root.micShown || root.confirmCard !== null
     anchors { top: true; right: true; bottom: true; left: true }
     color: "transparent"
     exclusionMode: ExclusionMode.Ignore

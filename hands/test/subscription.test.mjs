@@ -6,14 +6,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   createSubscriptionProvider, claudeArgs, codexArgs, brainEnv, operatorLayout, parseClaudeEvent, parseCodexEvent,
   classifyFailure, renderItems, ENDED_TEXT, CODEX_DISABLED_FEATURES, CONTEXT_RESTART_TOKENS,
-  BRAIN_PREAMBLE, brainPreamble,
+  BRAIN_PREAMBLE, brainPreamble, OWNER_LOGIN_ARGS, OWNER_LOGIN_ENV,
 } from '../lib/providers/subscription.mjs';
 import { createMcpHandler, connectBridge, lineSplitter } from '../lib/providers/brain-mcp.mjs';
 import { TOOL_DECLS, toolsFor } from '../lib/agent/tools.mjs';
@@ -172,6 +172,115 @@ test('brain env is built from scratch: no keys, no tokens, no session bus; confi
   assert.equal(x.CLAUDE_CONFIG_DIR, undefined);
 });
 
+// ---------------------------------------------------------------- this computer's own login (2026-12-27)
+
+test('owner login: claude args add --no-chrome on top of every isolation flag, never --safe-mode; the default has neither', () => {
+  assert.deepEqual([...OWNER_LOGIN_ARGS], ['--no-chrome']);
+  const a = claudeArgs({ mcpConfig: '/op/hands-mcp.json', model: 'claude-sonnet-5-6', effort: 'low', profile: 'desktop', ownerLogin: true });
+  for (const f of OWNER_LOGIN_ARGS) assert.ok(a.includes(f), f);
+  assert.equal(a[a.indexOf('--tools') + 1], '');
+  assert.equal(a[a.indexOf('--allowedTools') + 1], 'mcp__hands__*');
+  assert.equal(a[a.indexOf('--setting-sources') + 1], '');
+  assert.equal(a[a.indexOf('--permission-prompts') + 1], 'none');
+  for (const f of ['--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands']) assert.ok(a.includes(f), f);
+  assert.equal(a[a.indexOf('--mcp-config') + 1], '/op/hands-mcp.json');
+  assert.ok(!a.includes('--bare'), 'never --bare: it ignores the subscription login');
+  // --safe-mode drops the --mcp-config server too, so the brain would have no Hands tools
+  assert.ok(!a.includes('--safe-mode'), 'never --safe-mode: it drops the hands MCP server');
+  assert.ok(a.includes('--mcp-config') && a.includes('--strict-mcp-config'));
+  // the separate sign-in (and every kiosk and staff brain) keeps its arguments exactly
+  const b = claudeArgs({ mcpConfig: '/op/hands-mcp.json', model: 'claude-sonnet-5-6', effort: 'low', profile: 'desktop' });
+  assert.deepEqual(b, a.filter((x) => !OWNER_LOGIN_ARGS.includes(x)));
+});
+
+test('owner login: only CLAUDE_CONFIG_DIR leaves the operator dir; HOME, XDG and TMPDIR stay; keys, tokens and the bus stay out', () => {
+  const l = operatorLayout('/home/owner/.local/state/maslow-hands/owner-brain');
+  const base = {
+    PATH: '/usr/bin', HOME: '/home/owner', ANTHROPIC_API_KEY: 'k', ANTHROPIC_AUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN: 't',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:x', XDG_RUNTIME_DIR: '/run/user/1', CLAUDE_CONFIG_DIR: '/elsewhere',
+  };
+  const c = brainEnv('claude-code', l, base, '/opt/node/bin', { claudeConfig: '/home/owner/.claude' });
+  assert.equal(c.CLAUDE_CONFIG_DIR, '/home/owner/.claude');
+  for (const k of ['HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'TMPDIR']) assert.ok(c[k].startsWith(l.dir), k);
+  for (const [k, v] of Object.entries(OWNER_LOGIN_ENV)) assert.equal(c[k], v, k);
+  assert.equal(c.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
+  assert.equal(c.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR']) assert.equal(c[k], undefined, k);
+  const others = Object.entries(c).filter(([k]) => k !== 'CLAUDE_CONFIG_DIR' && k !== 'PATH').map(([, v]) => v).join('\n');
+  assert.doesNotMatch(others, /\/home\/owner\/\.claude/);
+  // without it: the isolated config dir, and none of the owner-login env
+  const d = brainEnv('claude-code', l, base);
+  assert.equal(d.CLAUDE_CONFIG_DIR, l.config);
+  for (const k of Object.keys(OWNER_LOGIN_ENV)) assert.equal(d[k], undefined, k);
+  // codex never takes it
+  const x = brainEnv('codex', l, base, '/opt/node/bin', { claudeConfig: '/home/owner/.claude' });
+  assert.equal(x.CODEX_HOME, l.config);
+  assert.equal(x.CLAUDE_CONFIG_DIR, undefined);
+});
+
+test('owner login: the provider runs the CLI and its status check on the owner\'s config dir; shutdown removes only operator-dir files', async () => {
+  const dir = opDir();
+  const own = mkdtempSync(join(tmpdir(), 'hands-owner-claude-'));
+  const removed = [];
+  const rm = async (path, o) => { removed.push(path); return rmSync(path, { force: true, ...o }); };
+  const seen = [];
+  const execFile = async (bin, args, opts) => { seen.push({ args, opts }); return { stdout: '{"loggedIn":true,"authMethod":"claude.ai","email":"owner@example.com"}' }; };
+  const { spawn, spawned } = fakeSpawn('claude', async ({ bridge, out, n }) => {
+    if (n !== 1) return;
+    out({ type: 'system', subtype: 'init', mcp_servers: [{ name: 'hands', status: 'connected' }] });
+    await bridge.tools();
+    await bridge.call('done', { say: 'ok' });
+  });
+  const brain = { ...brainFor(dir), claudeConfig: own };
+  const p = createSubscriptionProvider({ name: 'claude-code', model: 'claude-sonnet-5-6' }, { spawn, execFile, rm, bins: { claude: '/fake/claude' }, brain, profile: 'desktop' });
+  assert.equal(await p.check(), 'ready');
+  assert.deepEqual(seen[0].args, ['auth', 'status', '--json']);
+  assert.equal(seen[0].opts.env.CLAUDE_CONFIG_DIR, own);
+  assert.equal(seen[0].opts.cwd, operatorLayout(dir).cwd);
+  const t = await p.next({ system: 'SYS', history: [{ role: 'user', text: 'GOAL' }], tools: TOOL_DECLS });
+  assert.equal(t.call.name, 'done');
+  const { args, opts } = spawned[0];
+  for (const f of OWNER_LOGIN_ARGS) assert.ok(args.includes(f), f);
+  assert.equal(opts.env.CLAUDE_CONFIG_DIR, own);
+  assert.equal(opts.env.HOME, operatorLayout(dir).home);
+  assert.equal(opts.cwd, operatorLayout(dir).cwd);
+  assert.ok(args[args.indexOf('--mcp-config') + 1].startsWith(dir), 'the MCP config is written in the operator dir');
+  await p.close();
+  await p.shutdown();
+  assert.ok(removed.length > 0);
+  for (const r of removed) {
+    assert.ok(r.startsWith(dir + '/'), r);
+    assert.ok(!r.startsWith(own), r);
+  }
+  assert.deepEqual(readdirSync(own), [], 'nothing written to the owner\'s dir by Hands');
+  // a relative claudeConfig is never used; codex ignores it
+  const q = createSubscriptionProvider({ name: 'claude-code' }, { execFile, bins: { claude: '/fake/claude' }, brain: { ...brainFor(dir), claudeConfig: 'rel/.claude' } });
+  await q.check();
+  assert.equal(seen.at(-1).opts.env.CLAUDE_CONFIG_DIR, operatorLayout(dir).config);
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(own, { recursive: true, force: true });
+});
+
+test('owner login: only a claude.ai sign-in on the owner\'s dir counts; the isolated dir takes the CLI\'s word', async () => {
+  const dir = opDir();
+  let status = {};
+  const execFile = async () => ({ stdout: JSON.stringify(status) });
+  const mk = (claudeConfig) => createSubscriptionProvider({ name: 'claude-code' }, {
+    execFile, bins: { claude: '/fake/claude' }, brain: { ...brainFor(dir), ...(claudeConfig ? { claudeConfig } : {}) },
+  });
+  for (const [st, owner, isolated] of [
+    [{ loggedIn: true, authMethod: 'claude.ai' }, 'ready', 'ready'],
+    [{ loggedIn: true, authMethod: 'console' }, 'not_signed_in', 'ready'],
+    [{ loggedIn: true }, 'not_signed_in', 'ready'],
+    [{ loggedIn: false, authMethod: 'claude.ai' }, 'not_signed_in', 'not_signed_in'],
+  ]) {
+    status = st;
+    assert.equal(await mk('/home/owner/.claude').check(), owner, JSON.stringify(st));
+    assert.equal(await mk(null).check(), isolated, JSON.stringify(st));
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test('event parsing and failure classification', () => {
   assert.deepEqual(parseClaudeEvent({ type: 'system', subtype: 'init', mcp_servers: [{ name: 'hands', status: 'connected' }] }), { kind: 'init', ok: true });
   assert.equal(parseClaudeEvent({ type: 'system', subtype: 'init', mcp_servers: [{ name: 'hands', status: 'failed' }] }).ok, false);
@@ -290,40 +399,42 @@ test('claude-code: second run reuses the process; a turn without a call → call
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('R2#13: the bridge offers the run\'s tools; a later run with other tools re-sends the list (list_changed)', async () => {
+test('R2#13: a later run with another tool set gets a fresh CLI, whose first list is that run\'s (probe 2026-12-28)', async () => {
+  // claude 2.1.358, probed with the real brain-mcp and an empty config dir: a list_changed sent with the
+  // task message (as the engine did) loses the race, and that turn's system/init still lists the old tools
+  // (3 of 3 at 0 ms; at 50 ms it won). Live: a Guide run then a Do run → "I have no click or key tools".
+  // So this fake snapshots the list the moment the task message arrives, with no grace period.
   const dir = opDir();
   const lists = [];
   let changed = 0;
-  let bridgeRef;
-  const { spawn } = fakeSpawn('claude', async ({ bridge, out, n }) => {
-    bridgeRef = bridge;
+  const { spawn, spawned } = fakeSpawn('claude', async ({ bridge, out, n }) => {
     if (n === 1) out({ type: 'system', subtype: 'init', mcp_servers: [{ name: 'hands', status: 'connected' }] });
-    // the list and the task message travel on different pipes; a real CLI re-lists on the notification
-    await new Promise((r) => setTimeout(r, 20));
     lists.push((await bridge.tools()).map((t) => t.name));
     await bridge.call('done', { say: 'ok' });
     out({ type: 'result', is_error: false, result: '' });
   }, { onToolsChanged: () => { changed += 1; } });
   const p = createSubscriptionProvider({ name: 'claude-code' }, { spawn, bins: { claude: '/fake/claude' }, brain: brainFor(dir) });
 
-  // run 1: Do for a brain without ERP access
-  assert.equal((await p.next({ history: [{ role: 'user', text: 'one' }], tools: toolsFor('do') })).call.name, 'done');
+  // run 1: Guide
+  assert.equal((await p.next({ history: [{ role: 'user', text: 'one' }], tools: toolsFor('guide') })).call.name, 'done');
   await p.close();
-  assert.deepEqual(lists[0], toolsFor('do').map((t) => t.name));
-  assert.ok(!lists[0].includes('erp_read'));
-  assert.equal(changed, 0);
+  assert.deepEqual(lists[0], ['highlight', 'ask', 'done', 'fail']);
 
-  // run 2 on the same long-lived CLI: Guide. The list is re-sent before the task message.
-  assert.equal((await p.next({ history: [{ role: 'user', text: 'two' }], tools: toolsFor('guide') })).call.name, 'done');
+  // run 2: Do. Another tool set → the warm CLI goes and a fresh one starts with Do's tools.
+  assert.equal((await p.next({ history: [{ role: 'user', text: 'two' }], tools: toolsFor('do') })).call.name, 'done');
   await p.close();
-  assert.equal(changed, 1);
-  assert.deepEqual(lists[1], ['highlight', 'ask', 'done', 'fail']);
-  assert.deepEqual((await bridgeRef.tools()).map((t) => t.name), ['highlight', 'ask', 'done', 'fail']);
+  assert.equal(spawned.length, 2, 'a fresh CLI for the new tool set');
+  assert.equal(spawned[0].child.killedWith, 'SIGTERM');
+  assert.deepEqual(lists[1], toolsFor('do').map((t) => t.name));
+  assert.ok(!lists[1].includes('erp_read'));
+  const cfg = (i) => JSON.parse(readFileSync(spawned[i].args[spawned[i].args.indexOf('--mcp-config') + 1], 'utf8'));
+  assert.ok(cfg(1).mcpServers.hands.env.HANDS_BRAIN_TOKEN, 'the fresh CLI has a bridge token');
 
-  // run 3: same tools again → nothing re-sent
-  await p.next({ history: [{ role: 'user', text: 'three' }], tools: toolsFor('guide') });
+  // run 3: the same tools again → the warm CLI stays
+  await p.next({ history: [{ role: 'user', text: 'three' }], tools: toolsFor('do') });
   await p.close();
-  assert.equal(changed, 1);
+  assert.equal(spawned.length, 2);
+  assert.equal(changed, 0, 'no list ever changes under a running CLI');
   await p.shutdown();
   rmSync(dir, { recursive: true, force: true });
 });

@@ -19,7 +19,7 @@ import {
   V, MODES, STOP_BY, CONFIRM_TIMEOUT_S, PAUSE_TIMEOUT_S, QUESTION_TIMEOUT_S, GUIDE_WAIT_S,
   UI_HEARTBEAT_MS, RUN_HARD_CAP_S, VOICE_ANSWER_MAX_WORDS, CATEGORY_LABELS,
   ERROR_CODES, QUESTION_FIXED_OPTIONS, QUESTION_TITLES, newRunId, newNonce,
-  DEFAULT_GLIDE_MS, GLIDE_SETTLE_MS, PIXEL_KINDS, PROVIDER_INFO,
+  DEFAULT_GLIDE_MS, GLIDE_SETTLE_MS, PIXEL_KINDS, PROVIDER_INFO, VOICE_AREAS_MAX_AGE_MS,
 } from '../protocol.mjs';
 import { VOICE_MAX, TOUCH_ONLY, erpTierOk } from '../risk/floor.mjs';
 import { CATEGORY_RANK } from '../risk/categories.mjs';
@@ -136,7 +136,8 @@ const inRect = (x, y, r) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r
 export const centreCovered = (t, rects) => !!t && (rects ?? []).some((r) => inRect(t.x + t.w / 2, t.y + t.h / 2, r));
 
 /** What the overlay told the engine in its hello and `ui` notices (§3.4). */
-const overlayDefaults = () => ({ hello: false, glideMs: DEFAULT_GLIDE_MS, reserved: [], screen: null, reducedMotion: false });
+// voice: the Voice orb's last areas report with its arrival time ({monitor, w, h, rects, at}), or null
+const overlayDefaults = () => ({ hello: false, glideMs: DEFAULT_GLIDE_MS, reserved: [], screen: null, reducedMotion: false, voice: null });
 
 const fold = (s) => safeText(s, 80).toLowerCase();
 
@@ -513,12 +514,28 @@ export class RunManager {
 
   /**
    * The overlay's `ui {reserved}` notice (§3.4): only its own connection, and
-   * only the rects (validated in protocol.mjs).
+   * only the rects (validated in protocol.mjs). 2026-12-28: also `voice`, the Voice orb's areas
+   * (null withdraws them), kept with the time they came.
    */
   uiNotice(conn, req = {}) {
     if (!conn || conn !== this.uiConn) throw new HandsError('NOT_OVERLAY', 'overlay only');
     if (Array.isArray(req.reserved)) this.overlay = { ...this.overlay, reserved: req.reserved };
+    if (req.voice !== undefined) this.overlay = { ...this.overlay, voice: req.voice ? { ...req.voice, at: this.clock.now() } : null };
     return {};
+  }
+
+  /**
+   * The Voice orb's areas for a run's press check and fallback capture (modes.mjs voiceLayerRects):
+   * only for a desktop run (a kiosk keeps the whole Voice layer covering, as before) and only while
+   * the report is at most VOICE_AREAS_MAX_AGE_MS old (the overlay repeats it every second while the
+   * orb reports). Else null: the whole layer covers.
+   * @param {string} profile the run's profile
+   */
+  voiceAreasFor(profile) {
+    const v = this.overlay.voice;
+    if (profile !== 'desktop' || !v) return null;
+    const age = this.clock.now() - v.at;
+    return age >= 0 && age <= VOICE_AREAS_MAX_AGE_MS ? v : null;
   }
 
   /** True while the run's input is injecting or within INJECT_GUARD_MS of it (WAVE1 §3.3). */
@@ -677,6 +694,7 @@ export class RunManager {
       if (req.hello) {
         const h = req.hello;
         this.overlay = {
+          ...overlayDefaults(),
           hello: true,
           glideMs: h.glide_ms ?? DEFAULT_GLIDE_MS,
           reserved: h.reserved ?? [],
@@ -790,6 +808,8 @@ export class RunManager {
         },
         cardOpen: () => !!(run.confirm || run.question || run.pause),
         overlayRects: () => this.overlay.reserved,
+        // 2026-12-28: the Voice orb's own rects, so its full-screen layer does not cover every window
+        voiceAreas: () => this.voiceAreasFor(run.profile),
         // review #6: a window's title reaches the brain only once its app is allowed
         granted: (t) => this.#hasGrant(t),
         // wave 2 (WAVE2 §1.1): the preset's workspaces and apps narrow the windows Hands may use

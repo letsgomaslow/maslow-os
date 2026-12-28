@@ -9,7 +9,7 @@
 import * as nodeFs from 'node:fs';
 import { join, dirname } from 'node:path';
 import * as paths from '../paths.mjs';
-import { safeText } from '../log.mjs';
+import { safeText, friendlyClass } from '../log.mjs';
 
 export const GRANTS_FILE = 'grants.json';
 export const MAX_GRANTS = 64;
@@ -140,7 +140,7 @@ export function appName(target, label) {
       // fall through
     }
   }
-  return unquote(safeText(id.slice(4), NAME_MAX)) || 'this app';
+  return unquote(safeText(friendlyClass(id.slice(4)), NAME_MAX)) || 'this app';
 }
 
 /**

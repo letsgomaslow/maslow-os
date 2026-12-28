@@ -10,12 +10,19 @@
 //   operator dir (CLAUDE_CONFIG_DIR / CODEX_HOME, HOME pointed inside it). The
 //   owner's ~/.claude and ~/.codex are never used; Hands never reads, copies or
 //   stores the login; sign-out is the router's `rm -rf` of the dir, never `auth logout`.
+// - One exception, the desktop's owner only (onboarding 2026-12-27): with `login: "computer"` on the
+//   owner's claude-code row the CLI uses the Claude Code login already signed in on this computer.
+//   Only CLAUDE_CONFIG_DIR changes (to the owner's ~/.claude, `brain.claudeConfig`); HOME, cwd, the
+//   bridge and the MCP config stay in the operator dir, and OWNER_LOGIN_ARGS / OWNER_LOGIN_ENV keep
+//   everything else in that dir inert. Hands still never reads, copies, writes or removes anything
+//   there; stopping is only not naming it again.
 // - The environment is built from scratch: no API keys, no OAuth token
 //   variables, no session bus (so the brain cannot reach the keyring).
 // - The only tools the CLI gets are the `hands` MCP server (brain-mcp.mjs),
 //   which offers the run's tools (the loop's toolsFor(mode, scope), R2#13) and
-//   relays each call here; a later run with other tools re-sends the list and the
-//   MCP server tells the CLI (tools/list_changed). Each call is
+//   relays each call here. A later claude run with another tool set gets a fresh CLI (toolKey): the
+//   CLI does re-list on tools/list_changed, but a list sent with the task message loses the race
+//   (probe 2026-12-28, claude 2.1.358). The list is still re-sent on a change. Each call is
 //   returned from next() as one ProviderTurn; the loop gates and acts on it and
 //   the tool result goes back on the following next(). The brain proposes, the
 //   engine decides; there is no confirm tool and no shell.
@@ -83,6 +90,27 @@ export const CODEX_DISABLED_FEATURES = Object.freeze([
 ]);
 
 /**
+ * Extra `claude` flags on the owner's own login (2026-12-27, checked against `claude --help` 2.1.358 and a
+ * probe's system/init event): `--no-chrome` turns off the Claude in Chrome built-in server. The owner's
+ * settings, hooks, plugins and MCP servers are already off through `--setting-sources ''` and
+ * `--strict-mcp-config`, commands through `--disable-slash-commands` (claudeArgs), CLAUDE.md and memory
+ * through OWNER_LOGIN_ENV. Never `--safe-mode`: it also drops the `--mcp-config` server, so the brain would
+ * start with no Hands tools at all (2026-12-28, review probe: tools [] and mcp_servers []).
+ */
+export const OWNER_LOGIN_ARGS = Object.freeze(['--no-chrome']);
+/**
+ * Env for the same: no auto-memory (it reads and writes the config dir's projects/), no CLAUDE.md, no
+ * claude.ai connectors, no prompt history and no file checkpoints in the owner's dir.
+ */
+export const OWNER_LOGIN_ENV = Object.freeze({
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
+  ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
+  CLAUDE_CODE_SKIP_PROMPT_HISTORY: '1',
+  CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING: '1',
+});
+
+/**
  * Paths inside an operator dir (router creates them 0700, empty).
  * @param {string} dir  paths.operatorDir(tag)
  */
@@ -100,12 +128,15 @@ export function operatorLayout(dir) {
 /**
  * The whole environment for a brain process, built from scratch. Only PATH and
  * LANG come from the engine; no ANTHROPIC_*, OPENAI_*, CLAUDE_CODE_OAUTH_TOKEN,
- * CODEX_*_TOKEN, XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS.
+ * CODEX_*_TOKEN, XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS. `claudeConfig` (the owner's own
+ * login, claude-code only) is the one path outside the operator dir, and only as CLAUDE_CONFIG_DIR.
  * @param {'claude-code'|'codex'} name
  * @param {ReturnType<typeof operatorLayout>} layout
  * @param {NodeJS.ProcessEnv} [base]
+ * @param {string} [nodeDir]
+ * @param {{claudeConfig?:string|null}} [o]
  */
-export function brainEnv(name, layout, base = process.env, nodeDir = dirname(process.execPath)) {
+export function brainEnv(name, layout, base = process.env, nodeDir = dirname(process.execPath), { claudeConfig = null } = {}) {
   const env = {
     // The engine's own node first: a node-based CLI must not depend on mise, whose config is out of reach here.
     PATH: [nodeDir, base.PATH || '/usr/local/bin:/usr/bin:/bin'].filter(Boolean).join(delimiter),
@@ -118,8 +149,9 @@ export function brainEnv(name, layout, base = process.env, nodeDir = dirname(pro
     TMPDIR: join(layout.home, 'tmp'),
   };
   if (name === 'claude-code') {
-    env.CLAUDE_CONFIG_DIR = layout.config;
+    env.CLAUDE_CONFIG_DIR = claudeConfig || layout.config;
     env.DISABLE_AUTOUPDATER = '1';
+    if (claudeConfig) Object.assign(env, OWNER_LOGIN_ENV);
   } else {
     env.CODEX_HOME = layout.config;
   }
@@ -129,9 +161,10 @@ export function brainEnv(name, layout, base = process.env, nodeDir = dirname(pro
 /**
  * `claude` arguments (flags checked against `claude --help`, 2.1.334; `--effort` 2.1.304).
  * Never `--bare`: it ignores the subscription login. `--effort` only for one of CLAUDE_EFFORTS.
- * @param {{mcpConfig:string, model?:string, effort?:string|null, profile?:'kiosk'|'desktop'}} o
+ * `ownerLogin` (the owner's own config dir) adds OWNER_LOGIN_ARGS.
+ * @param {{mcpConfig:string, model?:string, effort?:string|null, profile?:'kiosk'|'desktop', ownerLogin?:boolean}} o
  */
-export function claudeArgs({ mcpConfig, model, effort = null, profile = 'kiosk' }) {
+export function claudeArgs({ mcpConfig, model, effort = null, profile = 'kiosk', ownerLogin = false }) {
   return [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
     '--strict-mcp-config', '--mcp-config', mcpConfig,
@@ -139,6 +172,7 @@ export function claudeArgs({ mcpConfig, model, effort = null, profile = 'kiosk' 
     '--permission-prompts', 'none',
     '--setting-sources', '',
     '--no-session-persistence', '--disable-slash-commands',
+    ...(ownerLogin ? OWNER_LOGIN_ARGS : []),
     '--system-prompt', brainPreamble(profile),
     ...(CLAUDE_EFFORTS.includes(effort) ? ['--effort', effort] : []),
     ...(model ? ['--model', model] : []),
@@ -305,6 +339,11 @@ export function scopedCommand(file, args, env, baseEnv, { systemdRun = '/usr/bin
 
 const KINDS = { 'claude-code': 'claude', codex: 'codex' };
 
+/** A tool list's name set, order-free (what the CLI's turn can call). */
+export function toolKey(list) {
+  return [...new Set((list ?? []).map((t) => String(t?.name ?? '')))].sort().join('\n');
+}
+
 /** Constant-time token comparison. */
 function sameToken(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -315,7 +354,7 @@ function sameToken(a, b) {
 
 /**
  * @param {{name:'claude-code'|'codex', model?:string, effort?:string}} settings
- * @param {{brain?:{dir:string, operator:string, verify():boolean|Promise<boolean>},
+ * @param {{brain?:{dir:string, operator:string, verify():boolean|Promise<boolean>, claudeConfig?:string},
  *          spawn?:typeof nodeSpawn, execFile?:(f:string, a:string[], o:object)=>Promise<{stdout:string}>,
  *          createServer?:typeof nodeCreateServer, writeFile?:Function, rm?:Function,
  *          bins?:{claude?:string|null, codex?:string|null}, nodePath?:string, script?:string,
@@ -324,6 +363,7 @@ function sameToken(a, b) {
  *          scope?:false|{systemdRun?:string, envBin?:string}, profile?:'kiosk'|'desktop'}} [deps]
  *   `scope:false` spawns the CLI directly (tests); by default it runs in its own systemd scope (scopedCommand).
  *   `brain` comes from the router; without it every call is `not_signed_in`. `profile` picks the preamble.
+ *   `brain.claudeConfig` (owner only, claude-code only) runs the CLI on that Claude Code config dir.
  * @returns {import('./index.mjs').Provider & {shutdown():Promise<void>}}
  * @throws {ProviderError} `bad_model`
  */
@@ -354,7 +394,9 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
     return spawn(c.file, c.args, { ...opts, env: c.env });
   };
   const layout = brain ? operatorLayout(brain.dir) : null;
-  const env = layout ? brainEnv(name, layout, baseEnv) : null;
+  // the owner's own login (router.mjs ownerSubscription): an absolute path, for claude only
+  const claudeConfig = kind === 'claude' && typeof brain?.claudeConfig === 'string' && brain.claudeConfig.startsWith('/') ? brain.claudeConfig : null;
+  const env = layout ? brainEnv(name, layout, baseEnv, undefined, { claudeConfig }) : null;
 
   // ---- state
   let server = null;
@@ -376,10 +418,13 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
   const ownCalls = new WeakSet();
   /** What the bridge offers: the current run's tools (R2#13); all of toolDecls only before any run. */
   let offered = toolDecls;
+  /** Tool names of the claude process now running (as its MCP server first listed them), or null. */
+  let procTools = null;
   const toolsLine = () => `${JSON.stringify({ t: 'tools', tools: offered.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })) })}\n`;
+  const listFor = (list) => (Array.isArray(list) && list.length ? list : toolDecls);
   /** Offer `list` from now on; an open bridge is told at once (before the task message that uses it). */
   const offer = (list) => {
-    const next = Array.isArray(list) && list.length ? list : toolDecls;
+    const next = listFor(list);
     const same = next.length === offered.length && next.every((t, j) => t.name === offered[j].name);
     offered = next;
     if (!same && conn && !conn.destroyed) conn.write(toolsLine());
@@ -533,7 +578,8 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
   async function startClaude() {
     context = 0;
     await writeFile(layout.mcpConfig, mcpConfigJson({ nodePath, script, socket: layout.socket, token }), { mode: 0o600 });
-    proc = run(bin, claudeArgs({ mcpConfig: layout.mcpConfig, model, effort, profile: deps.profile }), { cwd: layout.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    proc = run(bin, claudeArgs({ mcpConfig: layout.mcpConfig, model, effort, profile: deps.profile, ownerLogin: !!claudeConfig }), { cwd: layout.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    procTools = toolKey(offered);
     sent = 0;
     done = 0;
     attach(proc);
@@ -631,7 +677,7 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
     name,
     model,
 
-    /** Signed in to the isolated config dir? Runs the CLI's own status command; output is never kept. */
+    /** Signed in to the isolated config dir (or the owner's own)? Runs the CLI's own status command; output is never kept. */
     check: rateLimitedCheck(clock, async () => {
       if (!brain || !layout) return 'not_signed_in';
       if (!bin) return 'unavailable';
@@ -641,7 +687,10 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
         let loggedIn = false;
         try {
           const { stdout } = await execFile(bin, ['auth', 'status', '--json'], opts);
-          loggedIn = JSON.parse(String(stdout)).loggedIn === true;
+          const st = JSON.parse(String(stdout));
+          // On the owner's own dir only a claude.ai (plan) sign-in counts, as Hub's check: never bill a
+          // Console or API-key login the owner may switch their own Claude Code to later.
+          loggedIn = st.loggedIn === true && (!claudeConfig || st.authMethod === 'claude.ai');
         } catch { /* not signed in or unreadable */ }
         return loggedIn ? 'ready' : 'not_signed_in';
       }
@@ -667,7 +716,9 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
         answerPending(ENDED_TEXT);
         if (kind === 'claude') {
           await drainOpenTurn();
-          if (proc && context >= CONTEXT_RESTART_TOKENS) {
+          // A fresh CLI for another tool set too: the running one would start this run's turn on the
+          // old list (a Guide run, then Do: "I have no click or key tools", 2026-12-28).
+          if (proc && (context >= CONTEXT_RESTART_TOKENS || toolKey(listFor(tools)) !== procTools)) {
             // Fresh conversation: the old process, its bridge link and its token all go.
             kill();
             conn?.destroy();
@@ -720,7 +771,8 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
       if (kind === 'codex') kill();
     },
 
-    /** End of the staff or owner session (router sign-out): kill the CLI and the bridge. */
+    /** End of the staff or owner session (router sign-out): kill the CLI and the bridge. Only the operator
+     * dir's socket and MCP config are removed, never anything under `brain.claudeConfig`. */
     async shutdown() {
       runActive = false;
       answerPending(ENDED_TEXT);

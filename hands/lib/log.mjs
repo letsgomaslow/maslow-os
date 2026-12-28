@@ -48,6 +48,15 @@ export function safeText(s, max = 160) {
  * @param {unknown} url
  * @returns {string}
  */
+/**
+ * A window class as a person reads it: a reverse-DNS app id (three or more plain parts, as desktop
+ * entries name them: `com.anthropic.Claude`, `org.gnome.TextEditor`) shows its last part; any other
+ * class is kept (`firefox`, a Chrome app's `chrome-…__-Default`).
+ */
+export function friendlyClass(cls) {
+  return /^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9][A-Za-z0-9-]*){2,}$/.test(cls) ? cls.slice(cls.lastIndexOf('.') + 1) : cls;
+}
+
 export function hostOf(url) {
   if (typeof url !== 'string' || !url) return '';
   let u;

@@ -10,7 +10,7 @@
 // test/access-modes.test.mjs checks that the two agree.
 
 import { statSync } from 'node:fs';
-import { MAX_STEPS, MAX_TOKENS_PER_RUN, RUN_HARD_CAP_S } from '../protocol.mjs';
+import { MAX_STEPS, MAX_TOKENS_PER_RUN, RUN_HARD_CAP_S, MAX_VOICE_RECTS } from '../protocol.mjs';
 import { kioskFlag } from '../paths.mjs';
 import { hardDenyReason } from '../risk/floor.mjs';
 import { safeText } from '../log.mjs';
@@ -94,6 +94,13 @@ export const INPUTLESS_LAYER_NAMESPACES = freeze(['maslow-hands-pointer']);
  * surface counts (fail closed). All of them hide for a screenshot, so coverRects skips them.
  */
 export const MASKED_LAYER_NAMESPACES = freeze(['maslow-hands', ...INPUTLESS_LAYER_NAMESPACES]);
+/**
+ * 2026-12-28: Maslow Voice's orb layer. Patched (voice-patch/orb, level 2) it is a full-screen,
+ * mostly see-through Overlay layer. The orb reports the rects it draws and takes input in
+ * (`voiceAreas`, layer px); checkPoint and coverRects count only those for this one layer, and
+ * only when the report fits it (voiceLayerRects). Without one the whole layer counts (fail closed).
+ */
+export const VOICE_LAYER_NAMESPACE = 'maslow-voice';
 
 /** Desktop and pixel run budgets (§4.6) and their floor caps; DOM runs keep protocol's. */
 export const DESKTOP_BUDGETS = Object.freeze({ maxSteps: 80, maxTokens: 400_000, hardCapS: 1200 });
@@ -493,12 +500,15 @@ export function flattenLayers(layers) {
  *   rects it takes input in (bar, card, orb) in the overlay's own px: each is placed at that layer
  *   surface's position, so it is tested on the monitor the overlay is on (review #17), not the
  *   focused one. Without them, the whole surface counts.
+ *   For Maslow Voice's layer (VOICE_LAYER_NAMESPACE) only `voiceAreas` count, the rects the orb
+ *   draws and takes input in, when they fit that layer (voiceLayerRects); else the whole layer.
  * Layer `x`/`y` are taken as layout coordinates (verify on a multi-monitor laptop).
  * @param {{x:number, y:number}} pt
- * @param {{target:Target, clients:any[], layers:object, overlayRects?: {x:number,y:number,w:number,h:number}[]}} ctx
+ * @param {{target:Target, clients:any[], layers:object, overlayRects?: {x:number,y:number,w:number,h:number}[],
+ *   voiceAreas?: VoiceAreas|null}} ctx
  * @returns {{ok:true}|{ok:false, reason:'outside'|'covered'|'layer'}}
  */
-export function checkPoint(pt, { target, clients, layers, overlayRects } = {}) {
+export function checkPoint(pt, { target, clients, layers, overlayRects, voiceAreas } = {}) {
   if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y) || !target?.rect) return { ok: false, reason: 'outside' };
   if (!inRect(pt, target.rect)) return { ok: false, reason: 'outside' };
   const cs = Array.isArray(clients) ? clients : [];
@@ -514,10 +524,16 @@ export function checkPoint(pt, { target, clients, layers, overlayRects } = {}) {
     if (full && cws === ws && !(Number(self.fullscreen) > 0)) return { ok: false, reason: 'covered' };
     if ((c.floating === true || c.pinned === true || full) && inRect(pt, clientRect(c))) return { ok: false, reason: 'covered' };
   }
-  for (const l of flattenLayers(layers)) {
+  const all = flattenLayers(layers);
+  for (const l of all) {
     if (!COVERING_LAYER_LEVELS.includes(l.level) || INPUTLESS_LAYER_NAMESPACES.includes(l.namespace)) continue;
     if (MASKED_LAYER_NAMESPACES.includes(l.namespace) && Array.isArray(overlayRects)) {
       if (overlayRects.some((r) => inRect(pt, { x: l.x + num(r?.x), y: l.y + num(r?.y), w: num(r?.w), h: num(r?.h) }))) return { ok: false, reason: 'layer' };
+      continue;
+    }
+    const voice = voiceLayerRects(l, all, voiceAreas);
+    if (voice) {
+      if (voice.some((r) => inRect(pt, r))) return { ok: false, reason: 'layer' };
       continue;
     }
     if (inRect(pt, l)) return { ok: false, reason: 'layer' };
@@ -526,16 +542,49 @@ export function checkPoint(pt, { target, clients, layers, overlayRects } = {}) {
 }
 
 /**
+ * @typedef {{monitor:string, w:number, h:number, rects:{x:number,y:number,w:number,h:number}[]}} VoiceAreas
+ *   What the patched Voice orb reported (protocol `ui {voice}`): its layer's monitor and logical size,
+ *   and the rects it draws and takes input in, in that layer's px. The engine passes it only while
+ *   fresh, and only for a desktop run (runs.mjs voiceAreasFor).
+ */
+
+/**
+ * The rects (layout px) Maslow Voice's layer `l` really covers, from the orb's report, or null when
+ * the whole layer must count: `l` is not the one Voice layer above the windows (none, or two and
+ * which one reported is unknown), or the report is missing, malformed, or for another monitor or
+ * size (±1 px; a size in device px does not fit, so a scale mix-up fails closed).
+ * @param {{monitor:string, level:number, namespace:string, x:number, y:number, w:number, h:number}} l
+ * @param {object[]} all every layer (flattenLayers)
+ * @param {VoiceAreas|null|undefined} areas
+ * @returns {{x:number,y:number,w:number,h:number}[]|null}
+ */
+export function voiceLayerRects(l, all, areas) {
+  if (!l || l.namespace !== VOICE_LAYER_NAMESPACE || !COVERING_LAYER_LEVELS.includes(l.level)) return null;
+  if (!areas || typeof areas !== 'object' || !Array.isArray(areas.rects) || areas.rects.length > MAX_VOICE_RECTS) return null;
+  const voice = (Array.isArray(all) ? all : []).filter((x) => x?.namespace === VOICE_LAYER_NAMESPACE && COVERING_LAYER_LEVELS.includes(x.level));
+  if (voice.length !== 1 || voice[0] !== l) return null;
+  if (typeof areas.monitor !== 'string' || areas.monitor !== l.monitor) return null;
+  if (!(Math.abs(Number(areas.w) - l.w) <= 1 && Math.abs(Number(areas.h) - l.h) <= 1)) return null;
+  const out = [];
+  for (const r of areas.rects) {
+    if (!r || ![r.x, r.y, r.w, r.h].every(Number.isFinite) || r.w < 0 || r.h < 0) return null;
+    out.push({ x: l.x + r.x, y: l.y + r.y, w: r.w, h: r.h });
+  }
+  return out;
+}
+
+/**
  * What may be composited over the target's rect (review 2026-12-21 #5): `grim -g` captures the
  * screen, not the window, so these rects (layout px, clipped to the target) are blacked out of
  * every screenshot. Floating, pinned and fullscreen windows of the target's workspace, windows of
  * a special workspace that is shown, and top / overlay layer surfaces (notifications, popups), all
- * except the Hands overlay, which hides itself for the shot.
+ * except the Hands overlay, which hides itself for the shot. For Maslow Voice's layer only the
+ * orb's reported rects (`voiceAreas`, voiceLayerRects), when they fit it; else the whole layer.
  * @param {Target} target
- * @param {{clients:any[], monitors?:any[], layers?:object}} hy
+ * @param {{clients:any[], monitors?:any[], layers?:object, voiceAreas?: VoiceAreas|null}} hy
  * @returns {{x:number,y:number,w:number,h:number}[]}
  */
-export function coverRects(target, { clients, monitors, layers } = {}) {
+export function coverRects(target, { clients, monitors, layers, voiceAreas } = {}) {
   const r = target?.rect;
   if (!r) return [];
   const clip = (b) => {
@@ -559,10 +608,14 @@ export function coverRects(target, { clients, monitors, layers } = {}) {
     const b = clip(clientRect(c));
     if (b) out.push(b);
   }
-  for (const l of flattenLayers(layers)) {
+  const all = flattenLayers(layers);
+  for (const l of all) {
     if (!COVERING_LAYER_LEVELS.includes(l.level) || MASKED_LAYER_NAMESPACES.includes(l.namespace)) continue;
-    const b = clip(l);
-    if (b) out.push(b);
+    const voice = voiceLayerRects(l, all, voiceAreas);
+    for (const v of voice ?? [l]) {
+      const b = clip(v);
+      if (b) out.push(b);
+    }
   }
   return out;
 }

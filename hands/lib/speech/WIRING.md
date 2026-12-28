@@ -25,7 +25,8 @@ contract; the marked code blocks are checked by `test/speech-live.test.mjs`. Whe
   paused session. `listen cancel` goes to `live.push('cancel')` too (voice-wire review, 2026-12-26).
 - 5: `SPEECH_ERRORS` has `live_unavailable`; `tts.mjs` speaks `toWords(text)` (TTS and espeak-ng).
 - 6: overlay `Protocol.js`, `MicButton.qml`, `Service.qml`, `OrbBridge.qml`; orb patch
-  `OrbStage.qml`, `HandsBridgeClient.qml`. Not done: the packaged copy under `/usr/share/maslow/`
+  `OrbStage.qml`, `HandsBridgeClient.qml` (2026-12-27: the orb starts Hands Live on a desktop, no mic
+  beside it). Not done: the packaged copy under `/usr/share/maslow/`
   (needs the package build). Hub (`kiosk/hands/hub/hands.py`, mirrored to maslow-hub) checks
   `speech.live` like `liveProblems` and sets `live`, `liveModel` and `liveScreen` (desktop only).
 - 7: `~/.local/state/maslow-hands/live-spend.json` (the budget) and `live-estimate.json`.
@@ -239,8 +240,21 @@ if (conn === LIVE_CONN && !(Number.isInteger(req.utterance_words) && req.utteran
 - `voice-patch/orb/OrbStage.qml` (`takeTap`, `takeDoubleTap`; owner: tap = talk or pause, double
   tap = stop): a session up (connecting, live, rotating, paused) takes the tap (pause, resume,
   nothing while connecting) and the double tap (`end`); with no session a running task's tap pauses
-  or resumes it and its double tap stops it, as before; otherwise the tap is Voice's own. The orb
-  never starts a session: `OrbBridge.live('start')` is refused (`ORB_NO_START`).
+  or resumes it and its double tap stops it, as before.
+- **The orb starts Hands Live (owner, 2026-12-27: the orb is the voice, never the mic).** With no
+  session and no run, a tap on the orb sends `live('start')` through the bridge when Hands Live is
+  here (`off` or `fallback`), voice.json says `desktop` and Voice's own conversation is not open;
+  the tap then never reaches Voice's `startFromOrb`, so no Gemini Live session opens (Voice yields
+  the mic). A double tap while that start is on its way sends `end`. `OrbBridge.live('start')` is
+  taken only from an attached orb on a desktop (status.json profile `desktop`, the Omarchy kiosk
+  flag known absent, voice.json `desktop`); anywhere else it is refused at once (`ORB_NO_START`) and
+  the tap is Voice's own, as is every tap while the bridge is away. A refusal from the engine (no
+  voice key) stays with Hands (`OrbStage.liveError`, for an "Add key" line), never a fall back to
+  Gemini. The orb's face follows the session (thinking, listening, paused).
+- `Service.qml`: while a patched orb that starts Hands Live is attached (`orbBridge.orbAttached` and
+  `orbBridge.orbStartsLive`, set by the new `HandsBridgeClient`) the mic never shows (`micShown`
+  false); the confirmation card below still shows (`speechShown`) and maps the window. An orb patched
+  before that attaches without `orbStartsLive`; its tap is Voice's, so the mic stays.
 - `Service.qml`: reflect `status.speech.live`; show "working" only on the run's `accepted`, never
   because the voice said so.
 - Confirmation card (review 4 #2; placed by `Protocol.confirmPlace`, never over the bar): while `status.speech.pending_confirm` is set, show a card with

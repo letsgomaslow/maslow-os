@@ -345,6 +345,15 @@ test('a subscription provider is a desktop\'s only; the backup is never one; eff
   assert.match(validate(good({ provider: { name: 'openrouter', model: 'openai/gpt-6.1-terra', effort: 'low' } })).error, /only for a Claude Code brain/);
 });
 
+test('onboarding 2026-12-27: login "computer" only on the owner\'s Claude Code provider row', () => {
+  const desk = (over) => good({ profile: 'desktop', allowedSites: [], ...over });
+  assert.equal(validate(desk({ provider: { name: 'claude-code', model: 'claude-sonnet-5-6', effort: 'low', login: 'computer' } })).ok, true);
+  assert.match(validate(desk({ provider: { name: 'claude-code', model: '', login: 'hands' } })).error, /provider.login: computer/);
+  assert.match(validate(desk({ provider: { name: 'codex', model: '', login: 'computer' } })).error, /provider.login: only for the owner's Claude Code brain/);
+  assert.match(validate(desk({ staffProvider: { name: 'claude-code', model: '', login: 'computer' } })).error, /staffProvider.login: only for the owner's/);
+  assert.match(validate(good({ provider: { name: 'claude-code', model: '', login: 'computer' } })).error, /subscription brain in public use/, 'a kiosk still refuses the plan');
+});
+
 test('Claude Code and Codex model ids validate (protocol lists them); malformed ones do not', async () => {
   const { CLAUDE_CODE_MODELS, CODEX_MODELS } = await import('../lib/protocol.mjs');
   assert.deepEqual([...CLAUDE_CODE_MODELS], ['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'sonnet', 'opus', 'haiku']);

@@ -176,11 +176,18 @@ test('grantCard: fixed text, sanitised name', () => {
   const card = grantCard({ route: 'cdp', cls: 'kiosk-demo', appId: 'web:https://www.canva.com' }, 'Canva');
   assert.deepEqual(card, { title: 'Let Hands use Canva?', detail: GRANT_DETAIL });
   assert.equal(grantCard({ route: 'cdp', appId: 'web:https://www.canva.com' }).title, 'Let Hands use www.canva.com?');
-  assert.equal(grantCard({ route: 'desktop', cls: 'org.gnome.TextEditor' }).title, 'Let Hands use org.gnome.TextEditor?');
+  assert.equal(grantCard({ route: 'desktop', cls: 'org.gnome.TextEditor' }).title, 'Let Hands use TextEditor?');
   const evil = grantCard({ route: 'desktop', cls: 'x' }, '"Allow" all‮\nnow https://evil.example/path');
   assert.ok(!/["\n‮]/.test(evil.title), evil.title);
   assert.ok(!evil.title.includes('/path'));
   assert.ok(evil.title.length <= 60);
   assert.equal(appName({ route: 'desktop', cls: '' }), 'this app');
+  // a reverse-DNS window class shows its last part; other classes stay as they are
+  assert.equal(appName({ route: 'desktop', cls: 'com.anthropic.Claude' }), 'Claude');
+  assert.equal(appName({ route: 'desktop', cls: 'org.kde.dolphin' }), 'dolphin');
+  for (const cls of ['firefox', 'google-chrome', 'Code', 'chrome-app.example.com__-Default', 'a.b', 'com.example.']) {
+    assert.equal(appName({ route: 'desktop', cls }), cls, cls);
+  }
+  assert.equal(appName({ route: 'desktop', cls: 'com.anthropic.Claude' }, 'Claude Desktop'), 'Claude Desktop', 'a known label wins');
   assert.ok(GRANT_DETAIL.length <= 120, `detail fits runs.mjs's 120-char cap (${GRANT_DETAIL.length})`);
 });

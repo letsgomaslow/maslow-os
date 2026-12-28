@@ -61,7 +61,11 @@ Item {
     }
     function cleanup() {
       top.setFile(top.statusPath, undefined)
+      top.setFile("/nonexistent-home/.local/state/omarchy/toggles/kiosk", undefined)
+      var b = bridge()
+      if (b) { b.orbAttached = false; voiceJson(undefined) }
       wait(400)
+      tryVerify(function() { return !svc.kioskFlag }, 1000)
     }
     function tap() { mousePress(mic, 32, 32); mouseRelease(mic, 32, 32) }
 
@@ -163,18 +167,33 @@ Item {
       compare(top.ops("listen")[1].action, "stop")
     }
 
-    function test_the_orb_bridge_never_starts_a_session() {
-      // voice-wire review #2: the orb's tap may pause, resume or end a session, never open a paid one
+    function bridge() {
+      if (typeof IpcRegistry === "undefined") return null
+      var hs = IpcRegistry.handlers
+      for (var i = 0; i < hs.length; i++) if (hs[i] && hs[i].target === "kiosk.hands-overlay/orb-bridge") return hs[i].bridge
+      return null
+    }
+    function voiceJson(profile) {
+      var vj = "/nonexistent-run/maslow-hands/voice.json"
+      top.setFile(vj, profile === undefined ? undefined : JSON.stringify({ voice: "on", profile: profile, orbFullscreen: true }))
+    }
+    function detach(b) { b.orbAttached = false; voiceJson(undefined); wait(20) }
+
+    function test_the_orb_bridge_never_starts_a_session_unless_attached_on_a_desktop() {
+      // voice-wire review #2, kept for everything but an attached orb on a desktop: pause, resume or
+      // end a session, never open a paid one
       // the bridge is found only through the shell's registry (NO_SHELL_IPC=1 run.sh has none)
       if (typeof IpcRegistry === "undefined") skip("no qs.Commons IpcRegistry (NO_SHELL_IPC)")
-      var b = null
-      var hs = IpcRegistry.handlers
-      for (var i = 0; i < hs.length; i++) if (hs[i] && hs[i].target === "kiosk.hands-overlay/orb-bridge") b = hs[i].bridge
+      var b = bridge()
       verify(b)
       top.status(top.speechOn({ live: "off" }))
       tryCompare(svc, "liveState", "off", 1000)
       Bus.sent = []
-      compare(b.live("start").code, "ORB_NO_START")
+      compare(b.live("start").code, "ORB_NO_START", "no orb attached")
+      voiceJson("kiosk")
+      b.orbAttached = true
+      tryCompare(b, "profile", "kiosk", 1000)
+      compare(b.live("start").code, "ORB_NO_START", "voice.json says kiosk")
       compare(top.ops("live").length, 0, "nothing sent")
       top.status(top.speechOn({ live: "live" }))
       tryCompare(svc, "liveState", "live", 1000)
@@ -183,6 +202,39 @@ Item {
       compare(top.ops("live")[0].action, "pause")
       compare(b.live("end").ok, true)
       compare(top.ops("live")[1].action, "end")
+      detach(b)
+    }
+
+    function test_the_attached_orb_starts_hands_live_on_a_desktop() {
+      // owner, 2026-12-27: the orb is the voice; its tap starts Hands Live on a desktop
+      if (typeof IpcRegistry === "undefined") skip("no qs.Commons IpcRegistry (NO_SHELL_IPC)")
+      var b = bridge()
+      top.status(top.speechOn({ live: "off" }))
+      tryCompare(svc, "liveState", "off", 1000)
+      voiceJson("desktop")
+      b.orbAttached = true
+      tryCompare(b, "profile", "desktop", 1000)
+      verify(b.desktop, "status.json desktop, no kiosk flag")
+      Bus.sent = []
+      var r = b.live("start")
+      compare(r.ok, true, "started")
+      compare(top.ops("live").length, 1)
+      compare(top.ops("live")[0].action, "start")
+      compare(top.ops("live")[0].v, 1)
+      // the kiosk flag wins at once, whatever voice.json says
+      top.setFile("/nonexistent-home/.local/state/omarchy/toggles/kiosk", "")
+      tryVerify(function() { return !b.desktop }, 1000, "kiosk flag: not a desktop")
+      Bus.sent = []
+      // (the flag also drops status.json, so the bridge sees no Hands Live at all)
+      compare(b.live("start").ok, false, "kiosk flag: refused")
+      compare(top.ops("live").length, 0)
+      top.setFile("/nonexistent-home/.local/state/omarchy/toggles/kiosk", undefined)
+      tryVerify(function() { return !svc.kioskFlag }, 1000)
+      // status.json's kiosk profile refuses too
+      top.setFile(top.statusPath, JSON.stringify({ schemaVersion: 1, state: "idle", run: null, access: { mode: "browser", profile: "kiosk" }, speech: top.speechOn({ live: "off" }) }))
+      tryVerify(function() { return !b.desktop }, 1000)
+      compare(b.live("start").code, "ORB_NO_START", "kiosk profile: refused")
+      detach(b)
     }
 
     function test_no_live_is_hold_to_talk_as_before() {
