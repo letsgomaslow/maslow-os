@@ -145,5 +145,8 @@ pass "the migration runs the same step only where maslow-hands is installed"
 
 grep -Fq 'run_first_run_step optional "turn on Maslow Hands"' "$ROOT/bin/omarchy-provision-first-run" ||
   fail "first run has an optional Hands step"
-grep -qxF maslow-hands "$ROOT/install/omarchy-base.packages" || fail "maslow-hands is in the base packages"
+# maslow-hands joins install/omarchy-base.packages only once a package repo or the ISO's local
+# packages (maslow-os-iso builder/local-packages.sh) provide it; until then a fresh ISO would stop
+# at pacman -Syw. Everything above works without it in the base list.
+! grep -qxF maslow-hands "$ROOT/install/omarchy-base.packages" || fail "maslow-hands is not in the base packages until it is published"
 pass "a fresh install carries maslow-hands and turns it on at first run"
