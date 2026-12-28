@@ -97,6 +97,10 @@ cat >"$test_tmp/bin/omarchy-pkg-add" <<'MOCK'
 printf 'package %s\n' "$*" >>"$OMARCHY_TEST_ROOT/events"
 [[ ${OMARCHY_TEST_PACKAGE_FAIL:-0} != 1 ]]
 MOCK
+cat >"$test_tmp/bin/omarchy-pkg-available" <<'MOCK'
+#!/bin/bash
+[[ $1 == hermes-desktop ]]
+MOCK
 cat >"$test_tmp/bin/git" <<'MOCK'
 #!/bin/bash
 if [[ ${OMARCHY_TEST_FETCH_FAIL:-0} == 1 && " $* " == *" --unshallow "* ]]; then exit 8; fi

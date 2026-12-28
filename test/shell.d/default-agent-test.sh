@@ -26,10 +26,6 @@ mkdir -p "$mock_bin" "$test_home" "$installed_dir"
 cat >"$mock_bin/omarchy-install-chromium-claude" <<'SH'
 #!/bin/bash
 echo claude-extension >>"$OMARCHY_TEST_STUB_LOG"
-if [[ ${OMARCHY_TEST_EXTENSION_FAIL:-false} == "true" ]]; then
-  echo "Extension installation failed" >&2
-  exit 1
-fi
 SH
 
 cat >"$mock_bin/omarchy-notification-send" <<'SH'
@@ -75,7 +71,7 @@ printf '%s\0' "$@" >"$OMARCHY_TEST_MISE_LOG"
 printf '%s\n' "$*" >>"$OMARCHY_TEST_MISE_HISTORY"
 
 if [[ $1 == "where" ]]; then
-  [[ ${OMARCHY_TEST_AGENT_INSTALLED:-false} == "true" || -f $OMARCHY_TEST_INSTALLED_DIR/$2 ]]
+  [[ ${OMARCHY_TEST_AGENT_INSTALLED:-false} == "true" || -f $OMARCHY_TEST_INSTALLED_DIR/${2//\//_} ]]
   exit
 fi
 
@@ -83,7 +79,7 @@ if [[ ${OMARCHY_TEST_MISE_FAIL:-false} == "true" ]]; then
   exit 1
 fi
 if [[ $1 == "use" ]] && (( $# == 3 )); then
-  touch "$OMARCHY_TEST_INSTALLED_DIR/${@: -1}"
+  touch "$OMARCHY_TEST_INSTALLED_DIR/${3//\//_}"
 fi
 SH
 
@@ -438,11 +434,9 @@ for selection in "${!expected_agents[@]}"; do
   OMARCHY_TEST_AGENT_INSTALLED=true omarchy-default-agent "$selection"
   [[ $(omarchy-default-agent) == $expected ]] || fail "default agent canonicalizes $selection"
 
-  if [[ $expected == "claude" ]]; then
-    grep -qx claude-extension "$stub_log" || fail "Claude selection installs the browser extension"
-  else
-    [[ ! -s $stub_log ]] || fail "other agents do not install the Claude extension"
-  fi
+  # Maslow asks before adding software, so choosing Claude leaves the browser
+  # extension to omarchy-install-chromium-claude.
+  [[ ! -s $stub_log ]] || fail "choosing $selection installs nothing else"
 
   mapfile -d '' -t mise_args <"$mise_log"
   [[ ${mise_args[0]} == "where" && ${mise_args[1]} == "${expected_packages[$expected]}" ]] ||
@@ -457,14 +451,6 @@ pass "default agent selects and opens every supported provider and alias"
   fail "default agent stores its selection in Omarchy user config"
 pass "default agent stores its selection in Omarchy user config"
 
-OMARCHY_TEST_AGENT_INSTALLED=true omarchy-default-agent pi
-: >"$agent_open_log"
-OMARCHY_TEST_AGENT_INSTALLED=true OMARCHY_TEST_EXTENSION_FAIL=true omarchy-default-agent claude >"$test_tmp/extension-failure" 2>&1
-[[ $(omarchy-default-agent) == "claude" ]] || fail "extension installation failure still selects Claude"
-mapfile -d '' -t agent_open_args <"$agent_open_log"
-[[ ${agent_open_args[*]} == "omarchy-agent" ]] || fail "extension installation failure still launches Claude"
-[[ ! -s $test_tmp/extension-failure ]] || fail "extension installation failure is silent"
-pass "extension installation failure silently continues selecting and launching Claude"
 OMARCHY_TEST_AGENT_INSTALLED=true omarchy-default-agent pi
 : >"$notification_history"
 : >"$agent_open_log"
@@ -563,6 +549,7 @@ OMARCHY_TEST_AGENT_INSTALLED=true OMARCHY_TEST_MISE_FAIL=true omarchy-default-ag
 pass "installed agent selection does not rerun the installer"
 
 # Muse follows the shared mise installation and launch path.
+printf '%s\n' copilot >"$agent_file"
 : >"$notification_history"
 : >"$agent_open_log"
 : >"$terminal_log"
@@ -579,8 +566,8 @@ if OMARCHY_TEST_MISE_FAIL=true omarchy-default-agent --install muse >"$test_tmp/
 fi
 [[ $(omarchy-default-agent) == "copilot" ]] || fail "failed Muse installation preserves the current default"
 [[ ! -s $muse_login_log && ! -s $agent_open_log ]] || fail "failed Muse installation skips login and launch"
-grep -F "Could not install Muse Code with mise" "$test_tmp/muse-install-failure-output" >/dev/null ||
-  fail "failed Muse installation identifies mise"
+grep -F "Could not install Muse Code" "$test_tmp/muse-install-failure-output" >/dev/null ||
+  fail "failed Muse installation is reported"
 pass "failed Muse mise installation preserves the selection and skips login"
 
 : >"$mise_history"
@@ -609,14 +596,10 @@ pass "installed Muse selects and opens directly"
 
 OMARCHY_TEST_AGENT_INSTALLED=true omarchy-default-agent pi
 : >"$agent_open_log"
-if OMARCHY_TEST_AGENT_INSTALLED=true OMARCHY_TEST_MISE_FAIL=true omarchy-default-agent musecode >"$test_tmp/muse-failure-output" 2>&1; then
-  fail "default agent rejects a failed Muse activation"
-fi
-[[ $(omarchy-default-agent) == "pi" ]] || fail "failed Muse activation preserves the current default agent"
-grep -F "Could not set Muse Code as the default coding agent" "$test_tmp/muse-failure-output" >/dev/null ||
-  fail "default agent reports a failed Muse activation"
-[[ ! -s $agent_open_log ]] || fail "failed Muse activation does not open an agent"
-pass "default agent reports Muse mise failures without changing the selection"
+OMARCHY_TEST_AGENT_INSTALLED=true OMARCHY_TEST_MISE_FAIL=true omarchy-default-agent musecode
+[[ $(omarchy-default-agent) == "muse" ]] || fail "installed Muse selection changes only the default"
+[[ -s $agent_open_log ]] || fail "installed Muse selection opens Muse"
+pass "installed Muse selection does not rerun the installer"
 
 # A manually installed launcher belongs to the user; selecting it must not
 # install a second copy or replace it with the Omarchy wrapper.
@@ -775,11 +758,13 @@ pass "agent launcher reports a missing default command"
 # through omarchy-install-openclaw-cli and never touch a mise environment.
 cat >"$mock_bin/omarchy-pkg-present" <<'SH'
 #!/bin/bash
-[[ $1 == openclaw && ${OMARCHY_TEST_OPENCLAW_INSTALLED:-false} == "true" ]]
+[[ $1 == openclaw ]] || exit 1
+[[ ${OMARCHY_TEST_OPENCLAW_INSTALLED:-false} == "true" || -f $OMARCHY_TEST_INSTALLED_DIR/openclaw ]]
 SH
 cat >"$mock_bin/omarchy-pkg-add" <<'SH'
 #!/bin/bash
 printf '%s\n' "pkg-add $*" >>"$OMARCHY_TEST_STUB_LOG"
+touch "$OMARCHY_TEST_INSTALLED_DIR/$1"
 SH
 cat >"$mock_bin/omarchy-launch-openclaw" <<'SH'
 #!/bin/bash

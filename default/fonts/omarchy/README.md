@@ -17,7 +17,7 @@ The private-use glyphs in `omarchy.ttf` are:
 - `U+E90C` — OpenClaw, traced from the lobster mascot the openclaw package ships as `dist/control-ui/favicon.svg`, since upstream publishes no monochrome SVG
 - `U+E90D` — Cursor, from <https://simpleicons.org/icons/cursor.svg>
 - `U+E90E` — Claude, from <https://simpleicons.org/icons/claude.svg>
-- `U+E90F` — Perplexity, from <https://simpleicons.org/icons/perplexity.svg>; moved from upstream `U+E90B` to preserve the existing Maslow mark.
+- `U+E90F` — Perplexity, from <https://simpleicons.org/icons/perplexity.svg>; moved off the slot Omarchy uses to preserve the existing Maslow mark.
 
 The agent marks are monochrome so the menu can render them using the active
 theme's foreground and selection colors.
