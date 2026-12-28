@@ -1,0 +1,37 @@
+# Packaged install only (HUB-PLAN-2026-12-24 §4 Phase 2 item 5): the recipe installs
+# this file as /usr/lib/systemd/user/maslow-hands.service. Kiosks and the laptop kit
+# keep using maslow-hands.service next to it (mise Node, the repo checkout); nothing
+# links this file, so a kiosk never loads it.
+#
+# Same conditions, restart policy and limits as maslow-hands.service; it differs in:
+#   - the system Node (nodejs 26 from [extra]), so no mise ExecCondition;
+#   - the tree under /usr/lib/maslow-hands; bin/hands.mjs is started the way the
+#     bin/hands wrapper does it (V8 heap capped at 128 MB);
+#   - no environment that loads code into node or switches dev hooks on.
+# A package upgrade (pacman, as root) cannot restart this user service, so the engine does it:
+# between runs it exits 75 when /usr/lib/maslow-hands changed (lib/server/install-watch.mjs), and
+# Restart=on-failure starts it again on the new code. Keep Restart= acting on a non-zero exit.
+# Not enabled by default: the package ships no .wants link and no preset. The
+# [Install] line is there so `systemctl --user enable maslow-hands` (Hub's switch)
+# starts it with the graphical session, like the kiosk unit; until Hub switches
+# Hands on, the enabled flag below keeps it inert anyway.
+
+[Unit]
+Description=Maslow Hands engine
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionPathExists=%h/.local/state/maslow-hands/enabled
+
+[Service]
+Type=simple
+UnsetEnvironment=NODE_OPTIONS NODE_PATH HANDS_DEV HANDS_DEV_SHOTS
+ExecStart=/usr/bin/node --max-old-space-size=128 /usr/lib/maslow-hands/bin/hands.mjs serve
+Restart=on-failure
+RestartSec=5
+Nice=5
+MemoryHigh=192M
+MemoryMax=384M
+
+[Install]
+WantedBy=graphical-session.target

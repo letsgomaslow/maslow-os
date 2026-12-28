@@ -1,0 +1,66 @@
+#!/bin/sh
+# hands-uninstall: the ordered Maslow Hands rollback (DESIGN.md §12).
+#
+#   hands-uninstall --dry-run   print the steps, change nothing
+#   hands-uninstall             run them
+#
+# Order matters: the engine and both plugins go first (a panel that ignores
+# touches is fixed by step 2 alone), the Voice patch is reverted while its
+# revert script still exists, the CDP flag goes before demo Chrome restarts,
+# and only then may the hands commits be reverted in git (step 5 prints the
+# commands; it never rewrites git by itself). A failed step is reported and the
+# rest still run, so a half-broken install still ends up switched off.
+set -u
+
+DRY=0
+for a in "$@"; do
+  case "$a" in
+    --dry-run|-n) DRY=1 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "hands-uninstall: unknown argument $a" >&2; exit 2 ;;
+  esac
+done
+
+HANDS_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+KIOSK_DIR=$(dirname -- "$HANDS_DIR")
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+HANDS_STATE="${MASLOW_HANDS_STATE_DIR:-$STATE_HOME/maslow-hands}"
+RUNTIME="${MASLOW_HANDS_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/maslow-hands}"
+FAILED=0
+
+say() { printf '%s\n' "$*"; }
+# Print a command, and run it unless this is a dry run.
+run() {
+  printf '   $ %s\n' "$*"
+  [ "$DRY" = 1 ] && return 0
+  "$@" || { FAILED=1; printf '   (step failed, continuing)\n' >&2; }
+}
+
+[ "$DRY" = 1 ] && say "Dry run: nothing is changed."
+
+say "1. Switch the engine off"
+run rm -f "$HANDS_STATE/enabled"
+run systemctl --user stop maslow-hands.service
+
+say "2. Disable the overlay and the Hub page"
+run omarchy-shell shell setPluginEnabled kiosk.hands-overlay false
+run omarchy-shell shell setPluginEnabled kiosk.hands false
+
+say "3. Revert the Voice patch"
+if [ -x "$HANDS_DIR/voice-patch/revert" ] || [ "$DRY" = 1 ]; then
+  run "$HANDS_DIR/voice-patch/revert"
+else
+  say "   (no voice-patch/revert here: nothing to revert)"
+fi
+
+say "4. Drop the CDP flag and close demo Chrome"
+run rm -f "$STATE_HOME/kiosk/presenter-hands"
+run "$KIOSK_DIR/bin/kiosk-presenter" off
+
+say "5. Then revert the hands commits in git and push (not done by this script):"
+say "   git -C $KIOSK_DIR/.. log --oneline -- kiosk/hands omarchy/plugins/kiosk.hands omarchy/plugins/kiosk.hands-overlay"
+say "   git -C $KIOSK_DIR/.. revert <those commits> && git -C $KIOSK_DIR/.. push"
+say "   State can go last: rm -rf $HANDS_STATE $RUNTIME"
+
+[ "$FAILED" = 0 ] || { echo "hands-uninstall: some steps failed (see above)" >&2; exit 1; }
+exit 0

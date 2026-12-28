@@ -1,0 +1,15 @@
+singleton Quickshell 1.0 Quickshell.qml
+singleton Hyprland 1.0 Hyprland.qml
+singleton Color 1.0 Color.qml
+singleton IpcRegistry 1.0 IpcRegistry.qml
+singleton Bus 1.0 Bus.qml
+Intersection 1.0 Intersection.qml
+Socket 1.0 Socket.qml
+SplitParser 1.0 SplitParser.qml
+FileView 1.0 FileView.qml
+ShellIpc 1.0 ShellIpc.qml
+Region 1.0 Region.qml
+PanelWindow 1.0 PanelWindow.qml
+Variants 1.0 Variants.qml
+singleton FileViewError 1.0 FileViewError.qml
+IpcHandler 1.0 IpcHandler.qml

@@ -1,0 +1,18 @@
+# Do run: reach out, press, Allow/Cancel card, answered, done. expires_at below 1e9 is "ms from now" for bin/hands-fixture-sock.mjs.
+{"v":1,"type":"ui","seq":1,"run":"r-0f1e2d3c","mode":"do","phase":"working","step":null,"cursor":null,"target":null,"card":null,"result":null,"answered":null,"actingAs":null}
+{"delay_ms":600}
+{"v":1,"type":"ui","seq":2,"run":"r-0f1e2d3c","mode":"do","phase":"working","step":{"n":1,"say":"Opening Customers"},"cursor":null,"target":null,"card":null,"result":null,"answered":null,"actingAs":"Mitchell Admin"}
+{"v":1,"type":"ui","seq":3,"run":"r-0f1e2d3c","mode":"do","phase":"reaching","step":{"n":1,"say":"Opening Customers"},"cursor":{"x":120,"y":300,"visible":true},"target":{"x":72,"y":280,"w":96,"h":40,"label":"Opening Customers"},"card":null,"result":null,"answered":null,"actingAs":"Mitchell Admin"}
+{"v":1,"type":"press","run":"r-0f1e2d3c","x":120,"y":300}
+{"delay_ms":1200}
+{"v":1,"type":"ui","seq":4,"run":"r-0f1e2d3c","mode":"do","phase":"working","step":{"n":2,"say":"Tapping Save"},"cursor":{"x":312,"y":388,"visible":true},"target":null,"card":null,"result":null,"answered":null,"actingAs":"Mitchell Admin"}
+{"delay_ms":900}
+{"v":1,"type":"ui","seq":5,"run":"r-0f1e2d3c","mode":"do","phase":"waiting","step":{"n":2,"say":"Tapping Save"},"cursor":{"x":312,"y":388,"visible":true},"target":{"x":264,"y":368,"w":96,"h":40,"label":"Tapping Save"},"card":{"kind":"confirm","id":"c1","nonce":"00112233445566778899aabbccddeeff","title":"Save customer Ana Ruiz?","detail":"Contacts › Ana Ruiz","category":"recordWrite","confirmBy":"touch_only","expires_at":45000},"result":null,"answered":null,"actingAs":"Mitchell Admin"}
+{"delay_ms":4000}
+{"v":1,"type":"ui","seq":6,"run":"r-0f1e2d3c","mode":"do","phase":"working","step":{"n":2,"say":"Tapping Save"},"cursor":{"x":312,"y":388,"visible":true},"target":null,"card":null,"result":null,"answered":{"id":"c1","allow":true,"by":"voice"},"actingAs":"Mitchell Admin"}
+{"v":1,"type":"ui","seq":7,"run":"r-0f1e2d3c","mode":"do","phase":"reaching","step":{"n":2,"say":"Tapping Save"},"cursor":{"x":312,"y":388,"visible":true},"target":{"x":264,"y":368,"w":96,"h":40,"label":"Tapping Save"},"card":null,"result":null,"answered":{"id":"c1","allow":true,"by":"voice"},"actingAs":"Mitchell Admin"}
+{"v":1,"type":"press","run":"r-0f1e2d3c","x":312,"y":388}
+{"delay_ms":900}
+{"v":1,"type":"ui","seq":8,"run":"r-0f1e2d3c","mode":"do","phase":"done","step":{"n":2,"say":"Tapping Save"},"cursor":{"x":312,"y":388,"visible":true},"target":null,"card":null,"result":{"ok":true,"say":"Ana Ruiz is saved."},"answered":null,"actingAs":"Mitchell Admin"}
+{"delay_ms":8000}
+{"v":1,"type":"ui","seq":9,"run":null,"mode":null,"phase":"idle","step":null,"cursor":null,"target":null,"card":null,"result":null,"answered":null,"actingAs":null}

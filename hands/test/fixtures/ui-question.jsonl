@@ -1,0 +1,6 @@
+# Question card (neutral rows), then a dry run step, then failed.
+{"v":1,"type":"ui","seq":1,"run":"r-3c4d5e6f","mode":"dry_run","phase":"working","step":{"n":1,"say":"Looking for Acme"},"cursor":null,"target":null,"card":null,"result":null,"answered":null,"actingAs":null}
+{"delay_ms":800}
+{"v":1,"type":"ui","seq":2,"run":"r-3c4d5e6f","mode":"dry_run","phase":"waiting","step":{"n":1,"say":"Looking for Acme"},"cursor":null,"target":null,"card":{"kind":"question","id":"q1","title":"Which Acme?","options":[{"id":"o1","text":"Acme, Newark"},{"id":"o2","text":"Acme, Austin"}],"expires_at":60000},"result":null,"answered":null,"actingAs":null}
+{"delay_ms":5000}
+{"v":1,"type":"ui","seq":3,"run":"r-3c4d5e6f","mode":"dry_run","phase":"stopped","step":{"n":1,"say":"Looking for Acme"},"cursor":null,"target":null,"card":null,"result":{"ok":false,"say":"I couldn't find a Save button.","code":"NO_TARGET"},"answered":null,"actingAs":null}

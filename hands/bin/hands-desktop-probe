@@ -1,0 +1,202 @@
+#!/usr/bin/env node
+// Maslow Hands desktop probe (WAVE1-FULL-PRODUCT.md §3.3, §7.2 item 1; Lane C).
+// LAPTOP ONLY. Run it with the same Node 26 as the engine:
+//   "$NODE" bin/hands-desktop-probe            read-only report (nothing is injected)
+//   "$NODE" bin/hands-desktop-probe --json     the same, as JSON
+//   "$NODE" bin/hands-desktop-probe --calibrate
+//        moves the pointer (no clicks) to two points per monitor, reads it back,
+//        and saves the result for this boot in $XDG_RUNTIME_DIR/maslow-hands
+//   "$NODE" bin/hands-desktop-probe --key-test 0xADDRESS
+//        sends "x" then BackSpace to that window through Hyprland send_key_state
+//        (put an empty text editor there that does NOT have focus)
+//
+// It refuses to run on a Maslow kiosk (the laptop/common.sh guard: a
+// ~/.config/kiosk/bin/kiosk-mode exists, or this copy of the repo is ~/.config).
+
+import { existsSync, realpathSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { join, dirname, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { homedir } from 'node:os';
+
+const SELF = fileURLToPath(import.meta.url);
+const LIB = join(dirname(SELF), '..', 'lib', 'desktop');
+const args = process.argv.slice(2);
+const env = process.env;
+
+const real = (p) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+
+/** null when this machine may run the probe, else the reason (laptop/common.sh guard_not_kiosk). */
+export function kioskGuard(e = env, self = SELF) {
+  const home = e.HOME || homedir();
+  const cfgs = [join(home, '.config'), e.XDG_CONFIG_HOME].filter(Boolean);
+  for (const c of cfgs) {
+    if (existsSync(join(c, 'kiosk', 'bin', 'kiosk-mode'))) {
+      return 'this machine has ~/.config/kiosk/bin/kiosk-mode, so it is a Maslow kiosk. The desktop probe is for laptops only.';
+    }
+  }
+  const me = real(self);
+  for (const c of cfgs) {
+    const rc = real(c);
+    if (me === rc || me.startsWith(rc + sep)) return 'this copy of the repo is inside ~/.config. On a laptop, run the probe from your test clone.';
+  }
+  return null;
+}
+
+function usage() {
+  return 'usage: hands-desktop-probe [--json] [--calibrate] [--key-test 0xADDRESS]';
+}
+
+function run(bin, argv, opts = {}) {
+  return new Promise((resolve) => {
+    execFile(bin, argv, { timeout: 4000, shell: false, ...opts }, (err, stdout) => {
+      resolve({ ok: !err, missing: err?.code === 'ENOENT', out: String(stdout ?? '') });
+    });
+  });
+}
+
+async function hyprRead(cmd) {
+  if (!['monitors', 'cursorpos', 'activewindow', 'version'].includes(cmd)) throw new Error('not allowed');
+  const r = await run('hyprctl', ['-j', cmd]);
+  if (!r.ok) throw new Error(`hyprctl ${cmd} failed`);
+  return JSON.parse(r.out);
+}
+
+async function report() {
+  const { connectWayland } = await import(join(LIB, 'wayland.mjs'));
+  const { monitorRects, layoutBox } = await import(join(LIB, 'input.mjs'));
+  const { detectYdotool } = await import(join(LIB, 'ydotool.mjs'));
+  const out = { hyprland: null, monitors: [], layoutBox: null, wayland: {}, tools: {}, atspi: null, permissions: null, backend: null };
+  try {
+    const v = await hyprRead('version');
+    out.hyprland = v.tag ?? v.version ?? null;
+  } catch (e) {
+    out.hyprland = `unavailable (${e.message})`;
+  }
+  try {
+    const rs = monitorRects(await hyprRead('monitors'));
+    out.monitors = rs;
+    out.layoutBox = layoutBox(rs);
+  } catch {
+    // reported as empty
+  }
+  try {
+    const wl = await connectWayland({ env });
+    for (const i of ['zwlr_virtual_pointer_manager_v1', 'zwp_virtual_keyboard_manager_v1', 'ext_foreign_toplevel_list_v1',
+      'zwlr_foreign_toplevel_manager_v1', 'hyprland_toplevel_export_manager_v1', 'zwlr_screencopy_manager_v1',
+      'ext_image_copy_capture_manager_v1', 'hyprland_focus_grab_manager_v1']) out.wayland[i] = wl.has(i);
+    wl.close();
+  } catch (e) {
+    out.wayland.error = e.message;
+  }
+  for (const [name, argv] of [['wtype', ['-h']], ['grim', ['-h']], ['python3', ['-V']]]) {
+    const r = await run(name, argv);
+    out.tools[name] = r.missing ? 'missing' : 'present';
+  }
+  out.tools.ydotool = await detectYdotool({ env });
+  const py = await run('/usr/bin/python3', ['-I', '-c', "import gi; gi.require_version('Atspi','2.0'); from gi.repository import Atspi; print('ok')"]);
+  out.atspi = py.ok && py.out.trim() === 'ok' ? 'gi Atspi 2.0 imports' : 'python3-gobject / Atspi not available';
+  const perm = await run('hyprctl', ['-j', 'getoption', 'ecosystem:enforce_permissions']);
+  try {
+    out.permissions = perm.ok ? JSON.parse(perm.out) : null;
+  } catch {
+    out.permissions = perm.out.trim().slice(0, 200) || null;
+  }
+  out.backend = out.wayland.zwlr_virtual_pointer_manager_v1 ? 'vpointer' : out.tools.ydotool.ok ? 'ydotool' : 'keys-only';
+  return out;
+}
+
+async function makeInput() {
+  const { createDesktopInput } = await import(join(LIB, 'input.mjs'));
+  const { hyprDispatch } = await import(join(LIB, 'hyprctl.mjs'));
+  return createDesktopInput({
+    backend: 'auto',
+    profile: 'desktop',
+    hypr: { read: hyprRead, dispatch: (k, a) => hyprDispatch(k, a, { env }) },
+    layout: () => hyprRead('monitors'),
+    env,
+  });
+}
+
+async function main() {
+  if (args.includes('-h') || args.includes('--help')) {
+    console.log(usage());
+    return 0;
+  }
+  const why = kioskGuard();
+  if (why) {
+    console.error(`hands-desktop-probe: ${why}`);
+    return 3;
+  }
+  const known = new Set(['--json', '--calibrate', '--key-test']);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--key-test') i++;
+    else if (!known.has(args[i])) {
+      console.error(usage());
+      return 2;
+    }
+  }
+  if (!env.HYPRLAND_INSTANCE_SIGNATURE || !env.WAYLAND_DISPLAY) {
+    console.error('hands-desktop-probe: run it inside your Hyprland session.');
+    return 2;
+  }
+  const json = args.includes('--json');
+  const result = { report: await report() };
+
+  if (args.includes('--calibrate')) {
+    const { calibrate, saveCalibration } = await import(join(LIB, 'input.mjs'));
+    const input = await makeInput();
+    try {
+      result.calibration = await calibrate(input, { hypr: { read: hyprRead }, monitors: await hyprRead('monitors') });
+      result.calibration.saved = saveCalibration(result.calibration, { env });
+      result.calibration.notes = input.notes();
+    } finally {
+      await input.close();
+    }
+  }
+  const ki = args.indexOf('--key-test');
+  if (ki >= 0) {
+    const address = String(args[ki + 1] ?? '');
+    const input = await makeInput();
+    try {
+      await input.key('x', { window: address });
+      await new Promise((r) => setTimeout(r, 300));
+      await input.key('Backspace', { window: address });
+      result.keyTest = { ok: true, address, note: 'an "x" should have appeared and gone in that window' };
+    } catch (e) {
+      result.keyTest = { ok: false, address, error: e.message };
+    } finally {
+      await input.close();
+    }
+  }
+
+  if (json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    const r = result.report;
+    console.log(`Hyprland: ${r.hyprland}`);
+    for (const m of r.monitors) console.log(`Monitor ${m.name}: ${m.w}x${m.h} logical at ${m.x},${m.y} (scale ${m.scale}, transform ${m.transform})`);
+    console.log(`Layout box: ${JSON.stringify(r.layoutBox)}`);
+    console.log(`Wayland: ${JSON.stringify(r.wayland)}`);
+    console.log(`Tools: wtype ${r.tools.wtype}, grim ${r.tools.grim}, python3 ${r.tools.python3}, ydotool ${r.tools.ydotool.ok ? 'usable' : r.tools.ydotool.reason}`);
+    console.log(`AT-SPI: ${r.atspi}`);
+    console.log(`Hyprland permissions (ecosystem:enforce_permissions): ${JSON.stringify(r.permissions)}`);
+    console.log(`Backend 'auto' would choose: ${r.backend}`);
+    if (result.calibration) console.log(`Calibration: ${JSON.stringify(result.calibration)}`);
+    if (result.keyTest) console.log(`Key test: ${JSON.stringify(result.keyTest)}`);
+  }
+  return 0;
+}
+
+if (real(process.argv[1] ?? '') === real(SELF)) {
+  main().then((code) => process.exit(code), (e) => {
+    console.error(`hands-desktop-probe: ${e.message}`);
+    process.exit(1);
+  });
+}

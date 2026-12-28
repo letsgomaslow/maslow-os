@@ -1,0 +1,24 @@
+#!/bin/bash
+# Run .circleci/hands-tests inside the user manager (a transient user service),
+# as Hands runs on Maslow OS. A CircleCI step is not part of the user's systemd
+# tree, so `systemd-run --user --scope` from the step itself could not move its
+# process into a scope; from inside a user service it can. The service runs
+# with Maslow OS's umask 022 (the VM's login umask is 002, and Hands skips
+# group-writable config) and /tmp is the tmpfs
+# hands-machine-setup mounted.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+uid=$(id -u)
+export XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
+node_bin=$HOME/.local/share/mise/installs/node/26/bin
+export HANDS_RESULTS=${HANDS_RESULTS:-/tmp/hands-results}
+exec systemd-run --user --wait --pipe --collect --quiet \
+  --unit="hands-ci-$$" \
+  --working-directory="$PWD" \
+  --property=UMask=0022 \
+  --setenv=PATH="$node_bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  --setenv=HOME="$HOME" --setenv=USER="$USER" --setenv=LANG=C.UTF-8 \
+  --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+  --setenv=DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+  --setenv=HANDS_RESULTS="$HANDS_RESULTS" \
+  -- "$PWD/.circleci/hands-tests" </dev/null

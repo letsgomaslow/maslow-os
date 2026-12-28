@@ -1,0 +1,21 @@
+{
+ "_help": [
+  "Pinned, reviewed capabilities of Groq chat models for Maslow Hands (design/WAVE3.md section 3.1).",
+  "Groq's GET /openai/v1/models gives ids and context windows but no capabilities, so Hub offers only models that are live AND listed here with tools true.",
+  "Source: console.groq.com/docs/models, /docs/tool-use and /docs/vision, read on 2026-12-22. priceIn/priceOut are USD per million tokens; null where Groq says 'contact sales'.",
+  "freeTier: true only for models that appear in Groq's rate-limits table (console.groq.com/docs/rate-limits, read 2026-12-22): qwen/qwen3.8-27b, openai/gpt-oss-120b, openai/gpt-oss-20b. llama-3.3-70b-versatile, llama-3.1-8b-instant and minimaxai/minimax-m2.7 are listed as Enterprise, 'contact sales' on the models page and have no row in the limits table, so they are NOT marked free (judge P1-J1). muse-spark-open is limited preview (access on request), so it is not marked free either.",
+  "Limits: the table there gives the plan's base limits (10 requests a minute, 100 a day, 8K tokens a minute, 200K tokens a day for the three free rows); the Free Plan's own figures were not confirmed and may be lower. One screenshot turn is about 2048 image tokens plus the prompt plus 1024 completion tokens, so the free tier is a try-it tier, not a working-day tier (judge P1-J7). Read the real x-ratelimit-limit-* values from one probe call before benching.",
+  "gpt-oss-20b and gpt-oss-120b always reason (no reasoning_effort 'none'); groq.mjs sends reasoning_effort 'low' for rows with reasoningEffort set, so the reasoning does not eat the 1024-token completion budget (judge P1-J8; check on the laptop).",
+  "maxImages and imageTokens are from the vision page. Hands sends at most one image per request (providers/images.mjs keepNewestImage).",
+  "Hub's Check result goes to Hub's cache, never into this file. Edit this file only after reading Groq's docs again, and update checked."
+ ],
+ "models": [
+  {"id": "qwen/qwen3.8-27b", "tools": true, "vision": true, "maxImages": 3, "imageTokens": 2048, "contextWindow": 131072, "priceIn": 0.80, "priceOut": 4.00, "freeTier": true, "preview": true, "checked": "2026-12-22"},
+  {"id": "meta-models/muse-spark-open", "tools": true, "vision": true, "maxImages": 5, "imageTokens": 1026, "contextWindow": 131072, "priceIn": null, "priceOut": null, "freeTier": false, "preview": true, "checked": "2026-12-22"},
+  {"id": "openai/gpt-oss-120b", "tools": true, "vision": false, "maxImages": 0, "contextWindow": 131072, "priceIn": 0.33, "priceOut": 0.71, "freeTier": true, "reasoningEffort": "low", "preview": false, "checked": "2026-12-22"},
+  {"id": "openai/gpt-oss-20b", "tools": true, "vision": false, "maxImages": 0, "contextWindow": 131072, "priceIn": 0.17, "priceOut": 0.36, "freeTier": true, "reasoningEffort": "low", "preview": false, "checked": "2026-12-22"},
+  {"id": "llama-3.3-70b-versatile", "tools": true, "vision": false, "maxImages": 0, "contextWindow": 131072, "priceIn": null, "priceOut": null, "freeTier": false, "enterprise": true, "preview": false, "checked": "2026-12-22"},
+  {"id": "llama-3.1-8b-instant", "tools": true, "vision": false, "maxImages": 0, "contextWindow": 131072, "priceIn": null, "priceOut": null, "freeTier": false, "enterprise": true, "preview": false, "checked": "2026-12-22"},
+  {"id": "minimaxai/minimax-m2.7", "tools": true, "vision": false, "maxImages": 0, "contextWindow": 196608, "priceIn": null, "priceOut": null, "freeTier": false, "enterprise": true, "preview": true, "checked": "2026-12-22"}
+ ]
+}

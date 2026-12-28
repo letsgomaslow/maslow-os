@@ -1,0 +1,150 @@
+#!/usr/bin/env node
+// Maslow Hands knowledge index tool (WAVE1-FULL-PRODUCT.md §5.1; Lane D).
+// Run it with the same Node 26 as the engine (node:sqlite with FTS5):
+//   "$NODE" bin/hands-kb index [--db PATH] [--dir KIND=PATH ...]
+//        rebuilds the index (default ~/.local/state/maslow-hands/kb.sqlite) from
+//        ~/.local/share/maslow-hands/kb/{odoo,procedures,policies,notes,references}/, this
+//        repo's knowledge/{procedures,policies}/ and settings knowledge.extraDirs (as notes);
+//        --dir replaces those sources (KIND is one of KB_KINDS). Run on a laptop or off-hours.
+//   "$NODE" bin/hands-kb query WORDS... [--kind KIND] [--limit N] [--json] [--db PATH]
+//   "$NODE" bin/hands-kb stats [--json] [--db PATH]
+// 2026-12-26 (owner: the knowledge base is core), each followed by a rebuild of the index:
+//   "$NODE" bin/hands-kb add-url https://... [--kind note|reference] [--json]
+//        fetches the page over https only and keeps it as Markdown (kb/<kind dir>/<slug>.md)
+//   "$NODE" bin/hands-kb add-file PATH [--kind ...] [--json]   .md .txt .rst, or .pdf via pdftotext
+//   "$NODE" bin/hands-kb list [--json]          what add-url / add-file added
+//   "$NODE" bin/hands-kb remove SLUG [--json]
+// With --json every answer is one JSON line; a failure is {ok:false, error:{code, message}}.
+// Exit codes: 0 ok, 1 error, 2 usage.
+
+import { indexKb, openKb, kbPath, kbDirsFor, formatHits, KB_KINDS } from '../lib/knowledge/kb.mjs';
+import { createIntake, INTAKE_KINDS, URL_KINDS, DEFAULT_INTAKE_KIND } from '../lib/knowledge/intake.mjs';
+import { load as loadSettings } from '../lib/settings.mjs';
+
+const USAGE = `usage: hands-kb index [--db PATH] [--dir KIND=PATH ...]
+       hands-kb query WORDS... [--kind ${KB_KINDS.join('|')}] [--limit N] [--json] [--db PATH]
+       hands-kb stats [--json] [--db PATH]
+       hands-kb add-url https://ADDRESS [--kind ${URL_KINDS.join('|')}] [--json] [--db PATH]
+       hands-kb add-file PATH [--kind ${INTAKE_KINDS.join('|')}] [--json] [--db PATH]
+       hands-kb list [--json]
+       hands-kb remove SLUG [--json] [--db PATH]`;
+
+function parse(argv) {
+  const o = { cmd: argv[0], words: [], dirs: [], json: false };
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    const val = () => {
+      if (i + 1 >= argv.length) throw new Error(`${a} needs a value`);
+      return argv[++i];
+    };
+    if (a === '--db') o.db = val();
+    else if (a === '--json') o.json = true;
+    else if (a === '--kind') o.kind = val();
+    else if (a === '--limit') o.limit = Number(val());
+    else if (a === '--dir') {
+      const v = val();
+      const eq = v.indexOf('=');
+      const kind = v.slice(0, eq);
+      if (eq < 1 || !KB_KINDS.includes(kind)) throw new Error(`--dir wants KIND=PATH with KIND one of ${KB_KINDS.join(', ')}`);
+      o.dirs.push({ kind, dir: v.slice(eq + 1) });
+    } else if (a === '--') {
+      o.words.push(...argv.slice(i + 1));
+      break;
+    } else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
+    else o.words.push(a);
+  }
+  const adds = o.cmd === 'add-url' || o.cmd === 'add-file';
+  // a web page is only ever a note or a reference (never a policy or procedure: they label Allow cards)
+  const kinds = o.cmd === 'add-url' ? URL_KINDS : adds ? INTAKE_KINDS : KB_KINDS;
+  if (o.kind !== undefined && !kinds.includes(o.kind)) throw new Error(`--kind: one of ${kinds.join(', ')}`);
+  if (o.limit !== undefined && !(Number.isInteger(o.limit) && o.limit >= 1 && o.limit <= 10)) throw new Error('--limit: 1-10');
+  if ((adds || o.cmd === 'remove') && o.words.length !== 1) throw new Error(`${o.cmd} takes exactly one ${o.cmd === 'remove' ? 'slug' : o.cmd === 'add-url' ? 'address' : 'path'}`);
+  return o;
+}
+
+/** settings.json as the engine reads it (for knowledge.extraDirs); null when it cannot be read. */
+function settingsNow() {
+  try {
+    return loadSettings().settings ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function reindex(db) {
+  try {
+    const r = await indexKb({ dirs: kbDirsFor({ settings: settingsNow() }), path: db });
+    return { ok: true, files: r.files, chunks: r.chunks, ms: r.ms };
+  } catch (e) {
+    return { ok: false, error: String(e?.message ?? e).slice(0, 120) };
+  }
+}
+
+async function main(argv) {
+  let o;
+  try {
+    o = parse(argv);
+  } catch (e) {
+    process.stderr.write(`hands-kb: ${e.message}\n${USAGE}\n`);
+    return 2;
+  }
+  const db = o.db ?? kbPath();
+  const out = (obj, text) => process.stdout.write(o.json ? `${JSON.stringify(obj)}\n` : `${text}\n`);
+  try {
+    if (o.cmd === 'index') {
+      const r = await indexKb({ dirs: o.dirs.length ? o.dirs : kbDirsFor({ settings: settingsNow() }), path: db });
+      process.stdout.write(`${JSON.stringify({ db, ...r })}\n`);
+      return 0;
+    }
+    if (o.cmd === 'query') {
+      if (!o.words.length) throw Object.assign(new Error('query needs words'), { usage: true });
+      const kb = openKb({ path: db });
+      const t0 = performance.now();
+      const hits = kb.search(o.words.join(' '), { kind: o.kind, limit: o.limit });
+      const ms = Math.round((performance.now() - t0) * 10) / 10;
+      kb.close();
+      process.stdout.write(o.json ? `${JSON.stringify({ ms, hits })}\n` : `${formatHits(hits)}\n(${hits.length} results, ${ms} ms)\n`);
+      return 0;
+    }
+    if (o.cmd === 'stats') {
+      const kb = openKb({ path: db });
+      const s = kb.stats();
+      kb.close();
+      process.stdout.write(o.json ? `${JSON.stringify({ db, ...s })}\n`
+        : `${db}\n${s.chunks} chunks from ${s.files} files; built ${s.built ?? 'unknown'}\n`
+          + `${Object.entries(s.byKind).map(([k, n]) => `  ${k}: ${n}`).join('\n')}\n`);
+      return 0;
+    }
+    const intake = createIntake();
+    if (o.cmd === 'add-url' || o.cmd === 'add-file') {
+      const kind = o.kind ?? DEFAULT_INTAKE_KIND;
+      const item = o.cmd === 'add-url' ? await intake.addUrl(o.words[0], { kind }) : await intake.addFile(o.words[0], { kind });
+      const index = await reindex(db);
+      out({ ok: true, item, items: [item], title: item.title, index }, `added ${item.kind} ${item.slug}: ${item.title}${index.ok ? '' : ` (index not rebuilt: ${index.error})`}`);
+      return 0;
+    }
+    if (o.cmd === 'list') {
+      const items = intake.list();
+      out({ ok: true, items }, items.map((x) => `${x.slug}\t${x.kind}\t${x.title}\t${x.source}`).join('\n') || '(nothing added)');
+      return 0;
+    }
+    if (o.cmd === 'remove') {
+      const r = intake.remove(o.words[0]);
+      const index = await reindex(db);
+      out({ ok: true, removed: r.slug, kind: r.kind, index }, `removed ${r.slug}`);
+      return 0;
+    }
+    process.stderr.write(`${USAGE}\n`);
+    return 2;
+  } catch (e) {
+    if (e?.usage) {
+      process.stderr.write(`hands-kb: ${e.message}\n${USAGE}\n`);
+      return 2;
+    }
+    if (o.json) process.stdout.write(`${JSON.stringify({ ok: false, error: { code: typeof e?.code === 'string' ? e.code : 'FAILED', message: String(e?.message ?? e).slice(0, 200) } })}\n`);
+    process.stderr.write(`hands-kb: ${e?.message ?? e}\n`);
+    return 1;
+  }
+}
+
+process.exitCode = await main(process.argv.slice(2));

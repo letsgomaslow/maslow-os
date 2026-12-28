@@ -1,0 +1,36 @@
+{
+  "http://127.0.0.1:8765": {
+    "label": "Hands test pages (mock ERP)",
+    "pointer": "mouse",
+    "busySelectors": [".o_blockUI", ".o_loading_indicator"],
+    "startUrl": "http://127.0.0.1:8765/odoo",
+    "denyPaths": [
+      "/img_kiosk/leave",
+      "/web/session/logout",
+      "/odoo/settings*",
+      "/odoo/action-base.*users*",
+      "/report/",
+      "/web/content/",
+      "/web/export/",
+      "/web/database/"
+    ],
+    "erp": true
+  },
+  "https://erp.infinitegrp.com": {
+    "label": "Infinite ERP",
+    "pointer": "mouse",
+    "busySelectors": [".o_blockUI", ".o_loading_indicator"],
+    "startUrl": "https://erp.infinitegrp.com/odoo",
+    "denyPaths": [
+      "/img_kiosk/leave",
+      "/web/session/logout",
+      "/odoo/settings*",
+      "/odoo/action-base.*users*",
+      "/report/",
+      "/web/content/",
+      "/web/export/",
+      "/web/database/"
+    ],
+    "erp": true
+  }
+}

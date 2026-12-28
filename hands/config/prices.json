@@ -1,0 +1,19 @@
+{
+ "_help": [
+  "Brain prices for the recipe bench and Hub's capability matrix (design/WAVE3.md sections 3.3, 3.4). USD per million tokens.",
+  "Groq prices are NOT here: they live in config/groq-models.json with the rest of the pinned Groq table. Local brains cost 0; a brain on a free tier costs 0 and is marked free tier.",
+  "OpenRouter: the live /models list (Hub's cache) wins; the rows here are a fallback only.",
+  "claude-api source: Anthropic's model table as cached on 2026-11-03 (Haiku 5.5: prompts up to 100K tokens; $0.50/$2.50 beyond, which Hands' small prompts do not reach).",
+  "Leave a model out rather than guess. A missing row prices as unknown (null), never as 0."
+ ],
+ "prices": {
+  "claude-api": {
+   "claude-haiku-5-5": {"in": 0.10, "out": 0.50, "checked": "2026-11-03"},
+   "claude-sonnet-5-5": {"in": 2.00, "out": 10.00, "checked": "2026-11-03"},
+   "claude-opus-5-5": {"in": 4.00, "out": 20.00, "checked": "2026-11-03"}
+  },
+  "openrouter": {
+   "anthropic/claude-haiku-5.5": {"in": 0.10, "out": 0.50, "checked": "2026-11-03", "note": "Anthropic list price; assumed the same on OpenRouter until the live list says otherwise"}
+  }
+ }
+}

@@ -1,0 +1,350 @@
+#!/usr/bin/python3 -I
+# Maslow Hands AT-SPI sidecar (WAVE1-FULL-PRODUCT.md §2.1, §3.1; Lane C).
+#
+# Reads JSON requests, one per line, on stdin and answers one JSON line each
+# on stdout. Started lazily by lib/desktop/atspi.mjs on the desktop profile.
+# Python stdlib + gobject (gi Atspi 2.0) only.
+#
+# Privacy: it returns roles, control names, states, boxes and action names.
+# It never returns the text inside a field, and for a password field only
+# whether it holds any text. Requests name one process id; nothing else on
+# the desktop is read.
+#
+# Coordinates: AT-SPI on Wayland only knows WINDOW coordinates (relative to
+# the toplevel surface). The client adds the Hyprland window position.
+#
+# Ops:
+#   {"id":1,"op":"ping"}
+#   {"id":2,"op":"snapshot","pid":123,"title":"Untitled","max":300}
+#   {"id":3,"op":"frame","pid":123,"title":"Untitled"}
+#   {"id":4,"op":"at","pid":123,"title":"Untitled","x":10,"y":20}
+#   {"id":5,"op":"action","ref":"123:0:1.0.2","index":0,"expect":{"role":"push button","name":"Save"}}
+
+import json
+import sys
+
+VERSION = 1
+MAX_LINE = 64 * 1024
+MAX_NODES = 300
+MAX_VISIT = 4000
+MAX_DEPTH = 40
+MAX_NAME = 80
+ALLOWED_ACTIONS = ("click", "press", "activate", "toggle", "jump", "select", "expand or contract")
+WINDOW_ROLES = ("frame", "window", "dialog", "alert", "file chooser")
+# "showing" and "visible" go to the engine: perceive/som.mjs marks only nodes that have both
+# (review 2026-12-21 #12; without them no AT-SPI mark was ever drawn).
+KEEP_STATES = ("focused", "focusable", "editable", "checked", "selected", "pressed",
+               "expanded", "enabled", "sensitive", "multi line", "showing", "visible")
+USEFUL_ROLES = ("push button", "toggle button", "check box", "radio button", "menu item",
+                "check menu item", "radio menu item", "menu", "combo box", "list item",
+                "page tab", "link", "text", "entry", "password text", "spin button", "slider",
+                "tree item", "table cell", "heading", "label", "icon", "image", "tool bar",
+                "document text", "paragraph", "terminal", "canvas")
+
+
+def load_atspi():
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+    return Atspi
+
+
+def clip(s, n=MAX_NAME):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "\u2026"
+
+
+class Sidecar:
+    def __init__(self, atspi):
+        self.A = atspi
+
+    # ---------------------------------------------------------- lookups
+
+    def app_for(self, pid):
+        if not isinstance(pid, int) or pid <= 0:
+            raise ValueError("bad pid")
+        desktop = self.A.get_desktop(0)
+        for i in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(i)
+            if app is None:
+                continue
+            try:
+                if app.get_process_id() == pid:
+                    return app
+            except Exception:
+                continue
+        raise LookupError("no accessible application for that process")
+
+    def windows(self, app):
+        out = []
+        for i in range(app.get_child_count()):
+            w = app.get_child_at_index(i)
+            if w is not None and self.role(w) in WINDOW_ROLES:
+                out.append((i, w))
+        return out
+
+    def window_for(self, pid, title):
+        app = self.app_for(pid)
+        wins = self.windows(app)
+        if not wins:
+            raise LookupError("application has no windows")
+        title = str(title or "")
+        if title:
+            for i, w in wins:
+                if self.name(w) == title:
+                    return i, w
+            for i, w in wins:
+                n = self.name(w)
+                if n and (title.startswith(n) or n.startswith(title)):
+                    return i, w
+        for i, w in wins:
+            if self.has_state(w, "active"):
+                return i, w
+        if len(wins) == 1:
+            return wins[0]
+        raise LookupError("window not found")
+
+    # ---------------------------------------------------------- node facts
+
+    def role(self, acc):
+        try:
+            return str(acc.get_role_name() or "")
+        except Exception:
+            return ""
+
+    def name(self, acc):
+        try:
+            return clip(acc.get_name())
+        except Exception:
+            return ""
+
+    def states(self, acc):
+        try:
+            ss = acc.get_state_set()
+            out = []
+            for s in ss.get_states():
+                nick = getattr(s, "value_nick", None) or str(s)
+                out.append(nick.replace("-", " ").lower())
+            return out
+        except Exception:
+            return []
+
+    def has_state(self, acc, nick):
+        return nick in self.states(acc)
+
+    def extents(self, acc):
+        try:
+            e = acc.get_extents(self.A.CoordType.WINDOW)
+            return {"x": int(e.x), "y": int(e.y), "w": int(e.width), "h": int(e.height)}
+        except Exception:
+            return None
+
+    def actions(self, acc):
+        try:
+            act = acc.get_action_iface()
+            if act is None:
+                return []
+            return [str(act.get_action_name(i) or "") for i in range(min(act.get_n_actions(), 8))]
+        except Exception:
+            return []
+
+    def char_count(self, acc):
+        try:
+            t = acc.get_text_iface()
+            return int(t.get_character_count()) if t is not None else 0
+        except Exception:
+            return 0
+
+    def describe(self, acc, ref):
+        role = self.role(acc)
+        st = self.states(acc)
+        node = {
+            "role": role,
+            "name": self.name(acc),
+            "states": [s for s in st if s in KEEP_STATES],
+            "rect": self.extents(acc),
+            "actions": self.actions(acc),
+            "ref": ref,
+        }
+        if role == "password text":
+            # The label only, never the text: just whether there is any.
+            node["hasText"] = self.char_count(acc) > 0
+        return node
+
+    # ---------------------------------------------------------- ops
+
+    def snapshot(self, pid, title, limit):
+        limit = max(1, min(int(limit or MAX_NODES), MAX_NODES))
+        wi, win = self.window_for(pid, title)
+        frame = self.extents(win)
+        nodes = []
+        focused = None
+        password_visible = False
+        password_rects = []
+        stack = [(win, "", 0)]
+        visited = 0
+        while stack and visited < MAX_VISIT and len(nodes) < limit:
+            acc, path, depth = stack.pop()
+            visited += 1
+            st = self.states(acc)
+            if path and ("showing" not in st or "visible" not in st):
+                continue
+            if path:
+                role = self.role(acc)
+                rect = self.extents(acc)
+                acts = self.actions(acc)
+                useful = bool(acts) or "focusable" in st or "editable" in st or role in USEFUL_ROLES
+                if useful and rect and rect["w"] > 0 and rect["h"] > 0:
+                    node = self.describe(acc, "%d:%d:%s" % (pid, wi, path))
+                    if role == "password text":
+                        password_rects.append(rect)
+                        if node.get("hasText"):
+                            password_visible = True
+                    # A nameless node with no action is noise, except a field.
+                    if node["name"] or acts or role in ("text", "entry", "password text"):
+                        nodes.append(node)
+                        if "focused" in st:
+                            focused = len(nodes)
+            if depth >= MAX_DEPTH:
+                continue
+            try:
+                n = acc.get_child_count()
+            except Exception:
+                n = 0
+            for i in reversed(range(min(n, 500))):
+                try:
+                    c = acc.get_child_at_index(i)
+                except Exception:
+                    c = None
+                if c is not None:
+                    stack.append((c, (path + "." if path else "") + str(i), depth + 1))
+        for i, node in enumerate(nodes):
+            node["n"] = i + 1
+        return {
+            "frame": {"w": frame["w"], "h": frame["h"]} if frame else None,
+            "nodes": nodes,
+            "focused": focused,
+            "passwordVisible": password_visible,
+            "passwordRects": password_rects,
+            "truncated": bool(stack),
+        }
+
+    def frame(self, pid, title):
+        _, win = self.window_for(pid, title)
+        f = self.extents(win)
+        return {"frame": {"w": f["w"], "h": f["h"]} if f else None}
+
+    def at(self, pid, title, x, y):
+        if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+            raise ValueError("bad point")
+        wi, win = self.window_for(pid, title)
+        acc, path = win, ""
+        for _ in range(MAX_DEPTH):
+            best = None
+            try:
+                n = acc.get_child_count()
+            except Exception:
+                n = 0
+            # The last matching child is the topmost one.
+            for i in range(min(n, 500)):
+                c = acc.get_child_at_index(i)
+                if c is None:
+                    continue
+                st = self.states(c)
+                if "showing" not in st:
+                    continue
+                r = self.extents(c)
+                if r and r["x"] <= x < r["x"] + r["w"] and r["y"] <= y < r["y"] + r["h"]:
+                    best = (c, i)
+            if best is None:
+                break
+            acc = best[0]
+            path = (path + "." if path else "") + str(best[1])
+        if not path:
+            return {"node": None}
+        return {"node": self.describe(acc, "%d:%d:%s" % (pid, wi, path))}
+
+    def resolve(self, ref):
+        parts = str(ref or "").split(":")
+        if len(parts) != 3:
+            raise ValueError("bad ref")
+        pid, wi, path = int(parts[0]), int(parts[1]), parts[2]
+        app = self.app_for(pid)
+        acc = app.get_child_at_index(wi)
+        if acc is None or self.role(acc) not in WINDOW_ROLES:
+            raise LookupError("window gone")
+        for step in [p for p in path.split(".") if p != ""]:
+            acc = acc.get_child_at_index(int(step))
+            if acc is None:
+                raise LookupError("element gone")
+        return acc
+
+    def action(self, ref, index, expect):
+        acc = self.resolve(ref)
+        if isinstance(expect, dict):
+            if expect.get("role") is not None and self.role(acc) != expect.get("role"):
+                raise LookupError("element changed")
+            if expect.get("name") is not None and self.name(acc) != expect.get("name"):
+                raise LookupError("element changed")
+        st = self.states(acc)
+        if "showing" not in st:
+            raise LookupError("element not showing")
+        acts = self.actions(acc)
+        if not isinstance(index, int) or index < 0 or index >= len(acts):
+            raise LookupError("no such action")
+        name = acts[index].lower()
+        if name not in ALLOWED_ACTIONS:
+            raise PermissionError("action not allowed")
+        ok = acc.get_action_iface().do_action(index)
+        return {"action": name, "done": bool(ok)}
+
+    def handle(self, req):
+        op = req.get("op")
+        if op == "ping":
+            return {"version": VERSION}
+        if op == "snapshot":
+            return self.snapshot(req.get("pid"), req.get("title"), req.get("max"))
+        if op == "frame":
+            return self.frame(req.get("pid"), req.get("title"))
+        if op == "at":
+            return self.at(req.get("pid"), req.get("title"), req.get("x"), req.get("y"))
+        if op == "action":
+            return self.action(req.get("ref"), req.get("index", 0), req.get("expect"))
+        raise ValueError("unknown op")
+
+
+def answer(side, line):
+    rid = None
+    try:
+        if len(line) > MAX_LINE:
+            raise ValueError("request too large")
+        req = json.loads(line)
+        if not isinstance(req, dict):
+            raise ValueError("bad request")
+        rid = req.get("id")
+        out = side.handle(req)
+        out["id"] = rid
+        out["ok"] = True
+        return out
+    except Exception as e:  # report, never crash the loop
+        return {"id": rid, "ok": False, "error": clip(type(e).__name__ + ": " + str(e), 160)}
+
+
+def main():
+    try:
+        side = Sidecar(load_atspi())
+    except Exception as e:
+        sys.stdout.write(json.dumps({"id": None, "ok": False, "error": "atspi unavailable: " + clip(str(e), 120)}) + "\n")
+        sys.stdout.flush()
+        return 2
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        sys.stdout.write(json.dumps(answer(side, line), separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

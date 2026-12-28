@@ -1,0 +1,7 @@
+# Guide run: highlight, the visitor taps, next highlight near the right edge (mirrored pointer), done.
+{"v":1,"type":"ui","seq":1,"run":"r-1a2b3c4d","mode":"guide","phase":"working","step":{"n":1,"say":"Showing you Customers"},"cursor":null,"target":null,"card":null,"result":null,"answered":null,"actingAs":null}
+{"v":1,"type":"ui","seq":2,"run":"r-1a2b3c4d","mode":"guide","phase":"waiting","step":{"n":1,"say":"Showing you Customers"},"cursor":{"x":120,"y":300,"visible":true},"target":{"x":72,"y":280,"w":96,"h":40,"label":"Tap Customers"},"card":null,"result":null,"answered":null,"actingAs":null}
+{"delay_ms":3000}
+{"v":1,"type":"ui","seq":3,"run":"r-1a2b3c4d","mode":"guide","phase":"waiting","step":{"n":2,"say":"Showing you New"},"cursor":{"x":470,"y":420,"visible":true},"target":{"x":430,"y":400,"w":80,"h":40,"label":"Tap New"},"card":null,"result":null,"answered":null,"actingAs":null}
+{"delay_ms":3000}
+{"v":1,"type":"ui","seq":4,"run":"r-1a2b3c4d","mode":"guide","phase":"done","step":{"n":2,"say":"Showing you New"},"cursor":{"x":470,"y":420,"visible":true},"target":null,"card":null,"result":{"ok":true,"say":"That's the new customer form."},"answered":null,"actingAs":null}

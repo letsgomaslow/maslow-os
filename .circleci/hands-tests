@@ -1,0 +1,44 @@
+#!/bin/bash
+# Run each hands/test/*.test.mjs in its own node process so one hanging or
+# crashing file cannot hide the others. Every file runs; the summary lists
+# the ones that failed and the job fails if any did.
+set -uo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+OUT=${HANDS_RESULTS:-/tmp/hands-results}
+mkdir -p "$OUT/junit" "$OUT/logs"
+
+node --version
+cd "$ROOT/hands" || exit 1
+
+failed=()
+total=0
+for file in test/*.test.mjs; do
+  name=$(basename "$file" .test.mjs)
+  total=$((total + 1))
+  printf '==> %s\n' "$file"
+  if timeout 300 node --test \
+      --test-reporter=spec --test-reporter-destination=stdout \
+      --test-reporter=junit --test-reporter-destination="$OUT/junit/$name.xml" \
+      "$file" >"$OUT/logs/$name.log" 2>&1; then
+    printf 'ok   %s\n' "$file"
+  else
+    status=$?
+    printf 'FAIL %s (exit %d)\n' "$file" "$status"
+    tail -n 60 "$OUT/logs/$name.log"
+    failed+=("$file")
+  fi
+done
+
+# hands-machine-setup installs pdftotext; a skipped PDF intake test means it
+# went missing, which would hide that test, so count it as a failure.
+if grep -Fq 'pdftotext is not installed' "$OUT/logs/kb-intake.log" 2>/dev/null; then
+  printf 'FAIL test/kb-intake.test.mjs: the PDF test was skipped (no pdftotext)\n'
+  failed+=("test/kb-intake.test.mjs (PDF test skipped)")
+fi
+
+printf '\n%d of %d test files failed\n' "${#failed[@]}" "$total"
+if (( ${#failed[@]} > 0 )); then
+  printf '  %s\n' "${failed[@]}"
+  exit 1
+fi

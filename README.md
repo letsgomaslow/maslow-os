@@ -9,7 +9,7 @@ Maslow OS is based on [Omarchy](https://omarchy.org/) and [Arch Linux](https://a
 ## What makes Maslow different
 
 - **Maslow Hub** brings together Home, Work, Connections, My context, Apps, and Settings. It shows existing work and account readiness through supported checks, preserves provider sign-in and permission flows, and delivers signed Hub updates with recovery and rollback.
-- **Maslow Voice** lets you talk to your computer. Describe what you want, and Voice hands the work to Codex, Claude Code or Hermes, keeps the work visible, and asks you before anything that needs your permission. Press **Super+H** to start talking.
+- **Maslow Voice** lets you talk to your computer. Describe what you want, and Voice hands the work to Codex, Claude Code or Hermes, keeps the work visible, and asks you before anything that needs your permission. Open it from the Maslow OS menu or with `omarchy launch voice`; **Super+H** opens Voice when Maslow Hands is not installed, and **Super+Shift+H** opens extended Voice.
 - **You stay in control.** Agents explain what they can do before their first autonomous launch, approvals are always yours, and provider sign-in stays in each provider's own flow.
 
 Voice and Hub are preview features that are still being tested on hardware. The accepted October 15 installed preview is Hub **2.0.3-1**, Voice **0.1.5-44**, and Free AI **0.1.0-3**. Its official Maslow logo and Manrope design, native handoffs, and canonical Hub rollback/reapply were checked on the Lenovo. This is a local preview, not a public package-channel release; provider and physical audio acceptance remain separate. See the [current baseline and evidence limits](docs/hub-2-baseline.md).
