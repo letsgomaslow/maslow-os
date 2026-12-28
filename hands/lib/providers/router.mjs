@@ -35,11 +35,20 @@
 //   The profile is read live: while the kiosk flag exists the audience is public, the
 //   owner's CLI is stopped (its dir and sign-in stay for the desktop), and a subscription
 //   `provider` gives way to the backup.
+// - onboarding 2026-12-27 (owner, Rakesh): the owner's claude-code row may say `login: "computer"`, and
+//   the CLI then uses the Claude Code login already signed in on this computer (ownerClaudeConfigDir,
+//   the owner's ~/.claude) instead of a separate sign-in into the owner's brain dir. The brain dir still
+//   holds the CLI's HOME, cwd, bridge and MCP config; only CLAUDE_CONFIG_DIR names the owner's dir
+//   (subscription.mjs OWNER_LOGIN_ARGS / OWNER_LOGIN_ENV keep the rest of it inert). The router only
+//   stats that dir: it never reads, copies, writes or removes anything in it, and no `rm` here takes a
+//   path in it (staff dirs and runtime operator dirs only). Switching back or signing out is only not
+//   naming it again. Staff, public and kiosk runs never get it.
 
 import { randomBytes, createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { join, isAbsolute, normalize, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
 import {
-  mkdir as fsMkdir, rm as fsRm, lstat as fsLstat, readdir as fsReaddir, readFile as fsReadFile,
+  mkdir as fsMkdir, rm as fsRm, lstat as fsLstat, readdir as fsReaddir, readFile as fsReadFile, realpath as fsRealpath,
 } from 'node:fs/promises';
 import { PROVIDER_INFO, PROVIDERS, REQUEST_AUDIENCES, STAFF_IDLE_S, STAFF_MAX_S, SUBSCRIPTION_MIN_AVAIL_MB } from '../protocol.mjs';
 import { profileOf } from '../access/modes.mjs';
@@ -54,6 +63,22 @@ import { createSplitProvider, splitAllowed, ERP_TIERS } from './split.mjs';
 
 /** The owner's persistent brain dir (E1, 2026-12-26): the CLI's HOME and config live under it. */
 export const ownerBrainDir = (env = process.env) => join(stateDir(env), 'owner-brain');
+
+/** The owner's claude-code row asks for this computer's own Claude Code login (onboarding 2026-12-27). */
+export const ownerLogin = (row) => row?.name === 'claude-code' && row?.login === 'computer';
+
+/**
+ * The owner's own Claude Code config dir: the engine's CLAUDE_CONFIG_DIR when it is an absolute path,
+ * else ~/.claude. A path only; nothing in it is ever read here.
+ */
+export function ownerClaudeConfigDir(env = process.env) {
+  const c = env.CLAUDE_CONFIG_DIR;
+  if (typeof c === 'string' && isAbsolute(c)) return normalize(c);
+  return join(env.HOME || homedir(), '.claude');
+}
+
+/** `a` and `b` are the same path or one is inside the other. */
+const nested = (a, b) => a === b || a.startsWith(b.endsWith(sep) ? b : b + sep) || b.startsWith(a.endsWith(sep) ? a : a + sep);
 
 /** Reason word on the public-use refusal of a subscription brain. */
 export const SUBSCRIPTION_STAFF_ONLY = 'SUBSCRIPTION_STAFF_ONLY';
@@ -164,7 +189,7 @@ export function memAvailableMb(meminfo) {
  * @param {{loadSettings:() => object,
  *          deps?:{createProvider?:Function, keyring?:object, fetch?:typeof fetch,
  *                 clock?:{now():number}, env?:NodeJS.ProcessEnv,
- *                 fs?:{mkdir?:Function, rm?:Function, lstat?:Function, readdir?:Function, readFile?:Function},
+ *                 fs?:{mkdir?:Function, rm?:Function, lstat?:Function, readdir?:Function, readFile?:Function, realpath?:Function},
  *                 readMeminfo?:() => Promise<string>, readTerms?:() => Promise<string>,
  *                 randomTag?:() => string, timers?:{setTimeout:Function, clearTimeout:Function},
  *                 subscription?:object, onChange?:(s:RouterState) => void, dev?:boolean, uid?:number,
@@ -177,7 +202,7 @@ export function createRouter({ loadSettings, deps = {} }) {
   const clock = deps.clock ?? Date;
   const env = deps.env ?? process.env;
   const fs = {
-    mkdir: fsMkdir, rm: fsRm, lstat: fsLstat, readdir: fsReaddir, readFile: fsReadFile, ...(deps.fs ?? {}),
+    mkdir: fsMkdir, rm: fsRm, lstat: fsLstat, readdir: fsReaddir, readFile: fsReadFile, realpath: fsRealpath, ...(deps.fs ?? {}),
   };
   const readMeminfo = deps.readMeminfo ?? (() => fs.readFile('/proc/meminfo', 'utf8'));
   const readTerms = deps.readTerms ?? (() => fs.readFile(brainTermsPath(env), 'utf8').catch(() => ''));
@@ -461,7 +486,28 @@ export function createRouter({ loadSettings, deps = {} }) {
     return owner;
   }
 
-  const sameRow = (a, b) => a?.name === b?.name && (a?.model ?? '') === (b?.model ?? '') && (a?.effort ?? '') === (b?.effort ?? '');
+  const sameRow = (a, b) => a?.name === b?.name && (a?.model ?? '') === (b?.model ?? '') && (a?.effort ?? '') === (b?.effort ?? '')
+    && (a?.login ?? '') === (b?.login ?? '');
+
+  /**
+   * The owner's Claude Code config dir, resolved, when the CLI may be named it (onboarding 2026-12-27): a
+   * real directory the engine's user owns, closed to writes by others, and apart from Hands' own state and
+   * runtime dirs (so no sweep or sign-out of ours can reach it, nor it ours). Else null. Metadata only.
+   */
+  async function ownerClaudeConfig() {
+    try {
+      const real = await fs.realpath(ownerClaudeConfigDir(env));
+      const st = await fs.lstat(real);
+      if (!st.isDirectory() || st.isSymbolicLink() || (st.mode & 0o022) !== 0 || (uid !== undefined && st.uid !== uid)) return null;
+      for (const root of [stateDir(env), runtimeDir(env)]) {
+        const r = resolve(root);
+        if (nested(real, r) || nested(real, await fs.realpath(r).catch(() => r))) return null;
+      }
+      return real;
+    } catch {
+      return null;
+    }
+  }
 
   /**
    * The owner's subscription brain for one run, or the reason it cannot start (a FALLBACK_REASONS word).
@@ -475,8 +521,14 @@ export function createRouter({ loadSettings, deps = {} }) {
     } catch {
       return { reason: 'unavailable', code: 'PROVIDER_UNAVAILABLE' };
     }
+    // this computer's own login (2026-12-27): the CLI is named the owner's config dir, which must pass now
+    let claudeConfig = null;
+    if (ownerLogin(ps)) {
+      claudeConfig = await ownerClaudeConfig();
+      if (!claudeConfig) return { reason: 'unavailable', code: 'PROVIDER_UNAVAILABLE' };
+    }
     if (rec.provider && !sameRow(rec.row, ps)) {
-      // the owner picked another model or brain: a new CLI, same dir (and the same sign-in)
+      // the owner picked another model, brain or login: a new CLI, same dir (and the same sign-in)
       try {
         await rec.provider.shutdown?.();
       } catch { /* best effort */ }
@@ -486,7 +538,13 @@ export function createRouter({ loadSettings, deps = {} }) {
     if (!rec.provider) {
       // the CLI starts only now, so memory is checked now
       if (await memLow()) return { reason: 'low_memory', code: 'LOW_MEMORY' };
-      const brain = { dir: rec.dir, operator: 'owner', verify: () => verifyDir(rec) };
+      const cfg = claudeConfig;
+      const brain = {
+        dir: rec.dir,
+        operator: 'owner',
+        verify: async () => (await verifyDir(rec)) && (!cfg || (await ownerClaudeConfig()) === cfg),
+        ...(cfg ? { claudeConfig: cfg } : {}),
+      };
       rec.provider = create(ps, { ...common, audience: 'owner', brain, subscription: { ...(deps.subscription ?? {}), profile: 'desktop' } });
       rec.row = { ...ps };
     }
@@ -670,9 +728,11 @@ export function createRouter({ loadSettings, deps = {} }) {
       let rec;
       let name;
       if (state.audience === 'owner') {
-        // owner: the dir prepareOwner() made, for the subscription brain the settings name
-        name = loadSettings()?.provider?.name;
-        if (!owner || PROVIDER_INFO[name]?.billing !== 'subscription') return null;
+        // owner: the dir prepareOwner() made, for the subscription brain the settings name. Never on this
+        // computer's own login (2026-12-27): the owner signs in to their own `claude`, not into a dir of ours.
+        const row = loadSettings()?.provider;
+        name = row?.name;
+        if (!owner || PROVIDER_INFO[name]?.billing !== 'subscription' || ownerLogin(row)) return null;
         rec = owner;
         rec.ready = false; // ask the CLI again on the next run
       } else {

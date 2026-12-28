@@ -255,6 +255,8 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
  *             // (no_key, keyring_locked, no_mic, too_short, stt_failed, no_speech, start_refused)
  *             // this engine reads speech.live (Hub writes that block only then; voice-wire review2 N2)
  *             speechLive:true,
+ *             // onboarding 2026-12-27: this engine reads provider.login ("computer", the owner's own Claude Code login)
+ *             claudeLogin:true,
  *             speech:{enabled:boolean, state:'idle'|'listening'|'transcribing'|'speaking'|'error',
  *                     heard:string|null, error:string|null}}} Status */
 

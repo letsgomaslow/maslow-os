@@ -418,7 +418,7 @@ const MODEL_RES = { openrouter: OPENROUTER_MODEL_RE, groq: GROQ_MODEL_RE, local:
 function checkProvider(key, p, errs, { dev }) {
   if (p === undefined || ((key === 'staffProvider' || key === 'backupProvider') && p === null)) return;
   if (!isObj(p)) return errs.push(`${key}: not an object`);
-  for (const k of Object.keys(p)) if (!['name', 'model', 'dataTier', 'endpoint', 'reasoning', 'maxTokens', 'effort'].includes(k)) errs.push(`${key}.${k}: unknown key`);
+  for (const k of Object.keys(p)) if (!['name', 'model', 'dataTier', 'endpoint', 'reasoning', 'maxTokens', 'effort', 'login'].includes(k)) errs.push(`${key}.${k}: unknown key`);
   if (!PROVIDERS.includes(p.name)) return errs.push(`${key}.name: unknown provider`);
   const info = PROVIDER_INFO[p.name];
   if (info.billing === 'none' && !dev) errs.push(`${key}: scripted provider outside dev`);
@@ -453,6 +453,12 @@ function checkProvider(key, p, errs, { dev }) {
   if (p.effort !== undefined) {
     if (p.name !== 'claude-code') errs.push(`${key}.effort: only for a Claude Code brain`);
     else if (!CLAUDE_EFFORTS.includes(p.effort)) errs.push(`${key}.effort: one of ${CLAUDE_EFFORTS.join('|')}`);
+  }
+  // onboarding 2026-12-27: the owner's Claude Code brain on this computer's own login (router.mjs ownerLogin).
+  // Only the owner's `provider` row; staff and backup rows never use the owner's login.
+  if (p.login !== undefined) {
+    if (key !== 'provider' || p.name !== 'claude-code') errs.push(`${key}.login: only for the owner's Claude Code brain`);
+    else if (p.login !== 'computer') errs.push(`${key}.login: computer, or left out for Hands' own sign-in`);
   }
   if (p.maxTokens !== undefined) {
     if (p.name !== 'openrouter') errs.push(`${key}.maxTokens: only for an OpenRouter brain`);

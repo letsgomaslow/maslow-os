@@ -6,14 +6,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   createSubscriptionProvider, claudeArgs, codexArgs, brainEnv, operatorLayout, parseClaudeEvent, parseCodexEvent,
   classifyFailure, renderItems, ENDED_TEXT, CODEX_DISABLED_FEATURES, CONTEXT_RESTART_TOKENS,
-  BRAIN_PREAMBLE, brainPreamble,
+  BRAIN_PREAMBLE, brainPreamble, OWNER_LOGIN_ARGS, OWNER_LOGIN_ENV,
 } from '../lib/providers/subscription.mjs';
 import { createMcpHandler, connectBridge, lineSplitter } from '../lib/providers/brain-mcp.mjs';
 import { TOOL_DECLS, toolsFor } from '../lib/agent/tools.mjs';
@@ -170,6 +170,92 @@ test('brain env is built from scratch: no keys, no tokens, no session bus; confi
   const x = brainEnv('codex', l, base);
   assert.equal(x.CODEX_HOME, l.config);
   assert.equal(x.CLAUDE_CONFIG_DIR, undefined);
+});
+
+// ---------------------------------------------------------------- this computer's own login (2026-12-27)
+
+test('owner login: claude args add --safe-mode and --no-chrome on top of every isolation flag; the default has neither', () => {
+  assert.deepEqual([...OWNER_LOGIN_ARGS], ['--safe-mode', '--no-chrome']);
+  const a = claudeArgs({ mcpConfig: '/op/hands-mcp.json', model: 'claude-sonnet-5-6', effort: 'low', profile: 'desktop', ownerLogin: true });
+  for (const f of OWNER_LOGIN_ARGS) assert.ok(a.includes(f), f);
+  assert.equal(a[a.indexOf('--tools') + 1], '');
+  assert.equal(a[a.indexOf('--allowedTools') + 1], 'mcp__hands__*');
+  assert.equal(a[a.indexOf('--setting-sources') + 1], '');
+  assert.equal(a[a.indexOf('--permission-prompts') + 1], 'none');
+  for (const f of ['--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands']) assert.ok(a.includes(f), f);
+  assert.equal(a[a.indexOf('--mcp-config') + 1], '/op/hands-mcp.json');
+  assert.ok(!a.includes('--bare'), 'never --bare: it ignores the subscription login');
+  // the separate sign-in (and every kiosk and staff brain) keeps its arguments exactly
+  const b = claudeArgs({ mcpConfig: '/op/hands-mcp.json', model: 'claude-sonnet-5-6', effort: 'low', profile: 'desktop' });
+  assert.deepEqual(b, a.filter((x) => !OWNER_LOGIN_ARGS.includes(x)));
+});
+
+test('owner login: only CLAUDE_CONFIG_DIR leaves the operator dir; HOME, XDG and TMPDIR stay; keys, tokens and the bus stay out', () => {
+  const l = operatorLayout('/home/owner/.local/state/maslow-hands/owner-brain');
+  const base = {
+    PATH: '/usr/bin', HOME: '/home/owner', ANTHROPIC_API_KEY: 'k', ANTHROPIC_AUTH_TOKEN: 'a', CLAUDE_CODE_OAUTH_TOKEN: 't',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:x', XDG_RUNTIME_DIR: '/run/user/1', CLAUDE_CONFIG_DIR: '/elsewhere',
+  };
+  const c = brainEnv('claude-code', l, base, '/opt/node/bin', { claudeConfig: '/home/owner/.claude' });
+  assert.equal(c.CLAUDE_CONFIG_DIR, '/home/owner/.claude');
+  for (const k of ['HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'TMPDIR']) assert.ok(c[k].startsWith(l.dir), k);
+  for (const [k, v] of Object.entries(OWNER_LOGIN_ENV)) assert.equal(c[k], v, k);
+  assert.equal(c.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
+  assert.equal(c.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR']) assert.equal(c[k], undefined, k);
+  const others = Object.entries(c).filter(([k]) => k !== 'CLAUDE_CONFIG_DIR' && k !== 'PATH').map(([, v]) => v).join('\n');
+  assert.doesNotMatch(others, /\/home\/owner\/\.claude/);
+  // without it: the isolated config dir, and none of the owner-login env
+  const d = brainEnv('claude-code', l, base);
+  assert.equal(d.CLAUDE_CONFIG_DIR, l.config);
+  for (const k of Object.keys(OWNER_LOGIN_ENV)) assert.equal(d[k], undefined, k);
+  // codex never takes it
+  const x = brainEnv('codex', l, base, '/opt/node/bin', { claudeConfig: '/home/owner/.claude' });
+  assert.equal(x.CODEX_HOME, l.config);
+  assert.equal(x.CLAUDE_CONFIG_DIR, undefined);
+});
+
+test('owner login: the provider runs the CLI and its status check on the owner\'s config dir; shutdown removes only operator-dir files', async () => {
+  const dir = opDir();
+  const own = mkdtempSync(join(tmpdir(), 'hands-owner-claude-'));
+  const removed = [];
+  const rm = async (path, o) => { removed.push(path); return rmSync(path, { force: true, ...o }); };
+  const seen = [];
+  const execFile = async (bin, args, opts) => { seen.push({ args, opts }); return { stdout: '{"loggedIn":true,"email":"owner@example.com"}' }; };
+  const { spawn, spawned } = fakeSpawn('claude', async ({ bridge, out, n }) => {
+    if (n !== 1) return;
+    out({ type: 'system', subtype: 'init', mcp_servers: [{ name: 'hands', status: 'connected' }] });
+    await bridge.tools();
+    await bridge.call('done', { say: 'ok' });
+  });
+  const brain = { ...brainFor(dir), claudeConfig: own };
+  const p = createSubscriptionProvider({ name: 'claude-code', model: 'claude-sonnet-5-6' }, { spawn, execFile, rm, bins: { claude: '/fake/claude' }, brain, profile: 'desktop' });
+  assert.equal(await p.check(), 'ready');
+  assert.deepEqual(seen[0].args, ['auth', 'status', '--json']);
+  assert.equal(seen[0].opts.env.CLAUDE_CONFIG_DIR, own);
+  assert.equal(seen[0].opts.cwd, operatorLayout(dir).cwd);
+  const t = await p.next({ system: 'SYS', history: [{ role: 'user', text: 'GOAL' }], tools: TOOL_DECLS });
+  assert.equal(t.call.name, 'done');
+  const { args, opts } = spawned[0];
+  for (const f of OWNER_LOGIN_ARGS) assert.ok(args.includes(f), f);
+  assert.equal(opts.env.CLAUDE_CONFIG_DIR, own);
+  assert.equal(opts.env.HOME, operatorLayout(dir).home);
+  assert.equal(opts.cwd, operatorLayout(dir).cwd);
+  assert.ok(args[args.indexOf('--mcp-config') + 1].startsWith(dir), 'the MCP config is written in the operator dir');
+  await p.close();
+  await p.shutdown();
+  assert.ok(removed.length > 0);
+  for (const r of removed) {
+    assert.ok(r.startsWith(dir + '/'), r);
+    assert.ok(!r.startsWith(own), r);
+  }
+  assert.deepEqual(readdirSync(own), [], 'nothing written to the owner\'s dir by Hands');
+  // a relative claudeConfig is never used; codex ignores it
+  const q = createSubscriptionProvider({ name: 'claude-code' }, { execFile, bins: { claude: '/fake/claude' }, brain: { ...brainFor(dir), claudeConfig: 'rel/.claude' } });
+  await q.check();
+  assert.equal(seen.at(-1).opts.env.CLAUDE_CONFIG_DIR, operatorLayout(dir).config);
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(own, { recursive: true, force: true });
 });
 
 test('event parsing and failure classification', () => {

@@ -5,9 +5,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, readdirSync, statSync, existsSync, writeFileSync, symlinkSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
+import { realpathSync, readFileSync } from 'node:fs';
 
-import { createRouter, termsFor, termsAccepted, ownerTermsAccepted, ownerTermsFor, BRAIN_TERMS, DESKTOP_BRAIN_TERMS, DESKTOP_TERMS_ENABLED, memAvailableMb, SUBSCRIPTION_STAFF_ONLY, FALLBACK_REASONS, ownerBrainDir } from '../lib/providers/router.mjs';
+import { createRouter, ownerLogin, ownerClaudeConfigDir, termsFor, termsAccepted, ownerTermsAccepted, ownerTermsFor, BRAIN_TERMS, DESKTOP_BRAIN_TERMS, DESKTOP_TERMS_ENABLED, memAvailableMb, SUBSCRIPTION_STAFF_ONLY, FALLBACK_REASONS, ownerBrainDir } from '../lib/providers/router.mjs';
 import { createProvider } from '../lib/providers/index.mjs';
 import { STAFF_IDLE_S, STAFF_MAX_S } from '../lib/protocol.mjs';
 
@@ -394,7 +395,7 @@ const OWNER_SETTINGS = {
 };
 
 /** A desktop router: `prof.v` is the live profile (the kiosk flag flips it), `checkState` what the CLI's check says. */
-function ownerSetup({ settings = OWNER_SETTINGS, terms = termsLine('Rakesh', 'claude-code'), mem = MEM_OK, checkState = 'ready' } = {}) {
+function ownerSetup({ settings = OWNER_SETTINGS, terms = termsLine('Rakesh', 'claude-code'), mem = MEM_OK, checkState = 'ready', extra = {} } = {}) {
   const prof = { v: 'desktop' };
   const checks = [];
   const shutAll = [];
@@ -413,7 +414,7 @@ function ownerSetup({ settings = OWNER_SETTINGS, terms = termsLine('Rakesh', 'cl
     };
   };
   const logs = [];
-  const s = setup({ settings, terms, mem, extra: { createProvider, profile: () => prof.v, log: (msg, f) => logs.push({ msg, ...f }) } });
+  const s = setup({ settings, terms, mem, extra: { createProvider, profile: () => prof.v, log: (msg, f) => logs.push({ msg, ...f }), ...extra } });
   return { ...s, prof, checks, shutAll, made, logs };
 }
 const createProvider0 = createProvider;
@@ -662,4 +663,149 @@ test('desktop terms (draft): off by default, so an owner\'s acceptance of the ki
   // staff sessions keep the kiosk terms whatever the flag
   assert.equal(termsAccepted(deskLine, 'Rakesh', 'claude-code'), false);
   assert.equal(termsAccepted(kioskLine, 'Rakesh', 'claude-code'), true);
+});
+
+// ---------------------------------------------------------------- this computer's own login (2026-12-27)
+
+const COMPUTER_SETTINGS = { ...OWNER_SETTINGS, provider: { ...OWNER_SETTINGS.provider, login: 'computer' } };
+
+/** An owner router whose CLAUDE_CONFIG_DIR is a fake ~/.claude with a marker file; every fs.rm path is recorded. */
+function computerSetup(o = {}) {
+  const removed = [];
+  const rm = async (path, opts) => { removed.push(String(path)); return rmSync(path, opts); };
+  const s = ownerSetup({ settings: COMPUTER_SETTINGS, ...o, extra: { fs: { rm }, ...(o.extra ?? {}) } });
+  const claude = join(s.root, 'home', '.claude');
+  mkdirSync(claude, { recursive: true, mode: 0o700 });
+  writeFileSync(join(claude, '.credentials.json'), 'owner-token-never-read');
+  writeFileSync(join(claude, 'settings.json'), '{"hooks":{}}');
+  s.env.CLAUDE_CONFIG_DIR = claude;
+  const untouched = () => {
+    assert.deepEqual(readdirSync(claude).sort(), ['.credentials.json', 'settings.json']);
+    assert.equal(readFileSync(join(claude, '.credentials.json'), 'utf8'), 'owner-token-never-read');
+  };
+  return { ...s, claude: realpathSync(claude), removed, untouched };
+}
+
+test('ownerLogin and ownerClaudeConfigDir: claude-code with login computer; the engine\'s absolute CLAUDE_CONFIG_DIR, else ~/.claude', () => {
+  assert.equal(ownerLogin({ name: 'claude-code', login: 'computer' }), true);
+  for (const row of [{ name: 'claude-code' }, { name: 'claude-code', login: 'hands' }, { name: 'codex', login: 'computer' }, null, undefined]) {
+    assert.equal(ownerLogin(row), false, JSON.stringify(row));
+  }
+  assert.equal(ownerClaudeConfigDir({ HOME: '/home/o' }), '/home/o/.claude');
+  assert.equal(ownerClaudeConfigDir({ HOME: '/home/o', CLAUDE_CONFIG_DIR: '/data/cc/' }), '/data/cc/');
+  assert.equal(ownerClaudeConfigDir({ HOME: '/home/o', CLAUDE_CONFIG_DIR: 'relative/cc' }), '/home/o/.claude', 'a relative path is not trusted');
+});
+
+test('owner, this computer\'s login: the CLI is named the owner\'s config dir; HOME and the rest stay in the brain dir; no sign-in env', async () => {
+  const s = computerSetup();
+  await s.router.start();
+  const r = await s.router.providerForRun();
+  assert.equal(r.name, 'claude-code');
+  assert.equal(r.fallback, undefined);
+  const made = s.made.at(-1);
+  assert.equal(made.brain.claudeConfig, s.claude);
+  assert.equal(made.brain.dir, ownerBrainDir(s.env), 'HOME, cwd, socket and MCP config still live in the brain dir');
+  assert.equal(await made.brain.verify(), true);
+  await r.close();
+  assert.equal(s.router.signInEnv(), null, 'Hub never opens a sign-in into the owner\'s own dir');
+  s.untouched();
+  s.cleanup();
+});
+
+test('owner, this computer\'s login: sign-out, restart, a staff session and switching back never rm anything in the owner\'s dir', async () => {
+  const settings = { ...COMPUTER_SETTINGS, provider: { ...COMPUTER_SETTINGS.provider } };
+  const s = computerSetup({ settings, terms: [termsLine('Rakesh', 'claude-code'), termsLine('Ana', 'claude-code')].join('\n') });
+  await s.router.start();
+  await (await s.router.providerForRun()).close();
+  // a staff session on the desktop (its own fresh operator dir, removed at done) and back to owner
+  await s.router.setAudience({ audience: 'staff', operator: 'Ana', provider: 'claude-code' });
+  const staffRun = await s.router.providerForRun();
+  assert.equal(s.made.at(-1).brain.claudeConfig, undefined, 'staff never gets the owner\'s login');
+  await staffRun.close();
+  await s.router.done();
+  assert.equal(s.router.state().audience, 'owner');
+  await (await s.router.providerForRun()).close();
+  // switch back to Hands' own sign-in: a new CLI on the isolated config dir, the owner's dir only no longer named
+  delete settings.provider.login;
+  await (await s.router.providerForRun()).close();
+  assert.equal(s.made.at(-1).brain.claudeConfig, undefined);
+  assert.ok(s.shutAll.length >= 2, 'the CLI on the owner\'s login was stopped');
+  assert.ok(s.router.signInEnv(), 'the separate sign-in is offered again');
+  // the kiosk flag, a restart and shutdown
+  s.prof.v = 'kiosk';
+  s.router.state();
+  s.prof.v = 'desktop';
+  settings.provider.login = 'computer';
+  await (await s.router.providerForRun()).close();
+  await s.router.start();
+  await s.router.close();
+  assert.ok(s.removed.length > 0, 'the staff dir was removed');
+  for (const p of s.removed) {
+    assert.ok(!(p === s.claude || p.startsWith(s.claude + sep) || s.claude.startsWith(p + sep)), `rm reached the owner's dir: ${p}`);
+  }
+  s.untouched();
+  s.cleanup();
+});
+
+test('owner, this computer\'s login: a config dir that is missing, open to writes by others, not a dir or inside Hands\' own dirs → backup', async () => {
+  const cases = {
+    missing: (s) => { rmSync(s.env.CLAUDE_CONFIG_DIR, { recursive: true, force: true }); },
+    writable: (s) => { chmodSync(s.env.CLAUDE_CONFIG_DIR, 0o777); },
+    file: (s) => { rmSync(s.env.CLAUDE_CONFIG_DIR, { recursive: true, force: true }); writeFileSync(s.env.CLAUDE_CONFIG_DIR, 'x'); },
+    inState: (s) => { s.env.CLAUDE_CONFIG_DIR = join(s.env.MASLOW_HANDS_STATE_DIR, 'cc'); mkdirSync(s.env.CLAUDE_CONFIG_DIR, { recursive: true, mode: 0o700 }); },
+    holdsState: (s) => { s.env.CLAUDE_CONFIG_DIR = s.root; },
+  };
+  for (const [name, spoil] of Object.entries(cases)) {
+    const s = computerSetup();
+    await s.router.start();
+    spoil(s);
+    const p = await s.router.providerForRun();
+    assert.equal(p.name, 'openrouter', name);
+    assert.equal(p.fallback.reason, 'unavailable', name);
+    assert.equal(s.made.filter((m) => m.brain).length, 0, `${name}: no CLI`);
+    await p.close();
+    s.cleanup();
+  }
+  // the dir going bad after the CLI started: the provider's own verify() fails (that run is unavailable)
+  const s = computerSetup();
+  await s.router.start();
+  await (await s.router.providerForRun()).close();
+  chmodSync(s.env.CLAUDE_CONFIG_DIR, 0o777);
+  assert.equal(await s.made.at(-1).brain.verify(), false);
+  s.cleanup();
+});
+
+test('this computer\'s login is the owner\'s only: public use, the kiosk flag and a kiosk staff brain never get it', async () => {
+  const k = computerSetup({ settings: { ...COMPUTER_SETTINGS, profile: 'kiosk' } });
+  k.prof.v = 'kiosk';
+  await k.router.start();
+  const p = await k.router.providerForRun();
+  assert.equal(p.name, 'openrouter', 'the backup, never the plan');
+  assert.equal(k.made.filter((m) => m.brain).length, 0);
+  await p.close();
+  k.untouched();
+  k.cleanup();
+  // a kiosk's staff session with the same row as its provider: the operator's own fresh dir only
+  const st = setup({ settings: { ...SETTINGS, staffProvider: null, provider: { name: 'claude-code', model: 'haiku', login: 'computer' } } });
+  st.env.CLAUDE_CONFIG_DIR = join(st.root, 'cc');
+  await st.router.setAudience({ audience: 'staff', operator: 'Ana', provider: 'claude-code' });
+  const sp = await st.router.providerForRun();
+  assert.equal(st.created.at(-1).brain.claudeConfig, undefined);
+  assert.ok(st.created.at(-1).brain.dir.includes(`${sep}operator-`));
+  await sp.close();
+  await st.router.done();
+  st.cleanup();
+});
+
+test('status.json says this engine reads provider.login, so Hub writes it only then', async () => {
+  const { createStatus } = await import('../lib/server/status.mjs');
+  const fs = { mkdirSync() {}, writeFileSync() {}, renameSync() {} };
+  const st = createStatus({ path: '/x/status.json', fs, timers: { setInterval: () => 0, clearInterval() {} } });
+  try {
+    assert.equal(st.get().claudeLogin, true);
+  } finally {
+    st.close?.();
+  }
+  const hub = new URL('../hub/hands.py', import.meta.url);
+  if (existsSync(hub)) assert.ok(readFileSync(hub, 'utf8').includes('value.get("claudeLogin") is True'), "Hub's check reads the same key");
 });
