@@ -2,7 +2,7 @@
 
 Maslow OS and your packages are kept up to date through _Maslow OS Update_ in the Maslow OS menu (`Super + Space`) or the `maslow update` command (the compatible `omarchy update` does the same). If a package mirror stalls on a download, the update retries once without the stall cutoff and keeps what already downloaded; if the mirror is still stuck, nothing is changed and you can simply try again later.
 
-Maslow OS uses the Omarchy engine and preserves its update ordering. One update can include Maslow presentation changes, [Omarchy engine releases](https://github.com/basecamp/omarchy/releases), migrations, Arch system packages from the [Omarchy Arch Mirror](https://github.com/omacom-io/omarchy-mirror), and [AUR](https://aur.archlinux.org/) packages. [Maslow OS release notes](https://github.com/letsgomaslow/maslow-os/releases) and engine notes are labeled separately before the update starts.
+Maslow OS uses the Omarchy engine and preserves its update ordering. One update can include Maslow presentation changes, [Omarchy engine releases](https://github.com/omacom/omarchy/releases), migrations, Arch system packages from the [Omarchy Arch Mirror](https://github.com/omacom-io/omarchy-mirror), and [AUR](https://aur.archlinux.org/) packages. [Maslow OS release notes](https://github.com/letsgomaslow/maslow-os/releases) and engine notes are labeled separately before the update starts.
 
 When updates are available, a circle arrow icon appears to the right of your clock. Click it to open Maslow OS Update. If a required step fails, the update is labeled unfinished and retains the actual failure status so it can be corrected and retried.
 

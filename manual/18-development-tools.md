@@ -4,6 +4,8 @@
 
 Maslow OS ships with [Neovim](https://neovim.io/) by default. For a different editor, open the Maslow OS menu (`Super + Space`) and browse _Install > Editor_. VS Code, Cursor, Zed, Sublime Text, Helix, Vim, and Emacs are listed there. If your editor is not listed, try _Install > Package_ and then _Install > AUR_.
 
+The original `vi` editor is also available out of the box. Run `vi filename` to edit a file in the terminal.
+
 Theme matching is offered for `VSCode`, `Cursor`, `VSCodium`, and `Helix`.
 
 You can set the system-wide default editor under `Setup > Defaults > Editor`.

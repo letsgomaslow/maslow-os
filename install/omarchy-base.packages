@@ -28,6 +28,7 @@ docker-compose
 dosfstools
 dotnet-runtime
 dua-cli
+elsewhen
 evince
 exfatprogs
 expac
@@ -100,6 +101,10 @@ omawrite
 omarchy-nvim
 openai-codex-bin
 orca
+omasnap
+# OWE owns desktop video backgrounds and feeds the lock screen its frames.
+owe
+owe-lockfeed
 pacman-contrib
 pamixer
 pinta
@@ -117,7 +122,6 @@ qt6-speech
 quickshell
 ripgrep
 ruby
-tensaku
 sddm
 slurp
 socat
@@ -140,6 +144,7 @@ ufw-docker
 unzip
 usage
 uwsm
+vi
 whois
 wireless-regdb
 wireplumber
