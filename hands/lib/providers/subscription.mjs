@@ -90,11 +90,13 @@ export const CODEX_DISABLED_FEATURES = Object.freeze([
 
 /**
  * Extra `claude` flags on the owner's own login (2026-12-27, checked against `claude --help` 2.1.358 and a
- * probe's system/init event): `--safe-mode` turns off CLAUDE.md, skills, installed plugins, hooks, MCP
- * servers, custom commands and agents and output styles from the owner's config dir; `--no-chrome` the
- * Claude in Chrome built-in server. On top of `--setting-sources ''` and `--strict-mcp-config` (claudeArgs).
+ * probe's system/init event): `--no-chrome` turns off the Claude in Chrome built-in server. The owner's
+ * settings, hooks, plugins and MCP servers are already off through `--setting-sources ''` and
+ * `--strict-mcp-config`, commands through `--disable-slash-commands` (claudeArgs), CLAUDE.md and memory
+ * through OWNER_LOGIN_ENV. Never `--safe-mode`: it also drops the `--mcp-config` server, so the brain would
+ * start with no Hands tools at all (2026-12-28, review probe: tools [] and mcp_servers []).
  */
-export const OWNER_LOGIN_ARGS = Object.freeze(['--safe-mode', '--no-chrome']);
+export const OWNER_LOGIN_ARGS = Object.freeze(['--no-chrome']);
 /**
  * Env for the same: no auto-memory (it reads and writes the config dir's projects/), no CLAUDE.md, no
  * claude.ai connectors, no prompt history and no file checkpoints in the owner's dir.
@@ -675,7 +677,10 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
         let loggedIn = false;
         try {
           const { stdout } = await execFile(bin, ['auth', 'status', '--json'], opts);
-          loggedIn = JSON.parse(String(stdout)).loggedIn === true;
+          const st = JSON.parse(String(stdout));
+          // On the owner's own dir only a claude.ai (plan) sign-in counts, as Hub's check: never bill a
+          // Console or API-key login the owner may switch their own Claude Code to later.
+          loggedIn = st.loggedIn === true && (!claudeConfig || st.authMethod === 'claude.ai');
         } catch { /* not signed in or unreadable */ }
         return loggedIn ? 'ready' : 'not_signed_in';
       }

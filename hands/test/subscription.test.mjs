@@ -174,8 +174,8 @@ test('brain env is built from scratch: no keys, no tokens, no session bus; confi
 
 // ---------------------------------------------------------------- this computer's own login (2026-12-27)
 
-test('owner login: claude args add --safe-mode and --no-chrome on top of every isolation flag; the default has neither', () => {
-  assert.deepEqual([...OWNER_LOGIN_ARGS], ['--safe-mode', '--no-chrome']);
+test('owner login: claude args add --no-chrome on top of every isolation flag, never --safe-mode; the default has neither', () => {
+  assert.deepEqual([...OWNER_LOGIN_ARGS], ['--no-chrome']);
   const a = claudeArgs({ mcpConfig: '/op/hands-mcp.json', model: 'claude-sonnet-5-6', effort: 'low', profile: 'desktop', ownerLogin: true });
   for (const f of OWNER_LOGIN_ARGS) assert.ok(a.includes(f), f);
   assert.equal(a[a.indexOf('--tools') + 1], '');
@@ -185,6 +185,9 @@ test('owner login: claude args add --safe-mode and --no-chrome on top of every i
   for (const f of ['--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands']) assert.ok(a.includes(f), f);
   assert.equal(a[a.indexOf('--mcp-config') + 1], '/op/hands-mcp.json');
   assert.ok(!a.includes('--bare'), 'never --bare: it ignores the subscription login');
+  // --safe-mode drops the --mcp-config server too, so the brain would have no Hands tools
+  assert.ok(!a.includes('--safe-mode'), 'never --safe-mode: it drops the hands MCP server');
+  assert.ok(a.includes('--mcp-config') && a.includes('--strict-mcp-config'));
   // the separate sign-in (and every kiosk and staff brain) keeps its arguments exactly
   const b = claudeArgs({ mcpConfig: '/op/hands-mcp.json', model: 'claude-sonnet-5-6', effort: 'low', profile: 'desktop' });
   assert.deepEqual(b, a.filter((x) => !OWNER_LOGIN_ARGS.includes(x)));
@@ -221,7 +224,7 @@ test('owner login: the provider runs the CLI and its status check on the owner\'
   const removed = [];
   const rm = async (path, o) => { removed.push(path); return rmSync(path, { force: true, ...o }); };
   const seen = [];
-  const execFile = async (bin, args, opts) => { seen.push({ args, opts }); return { stdout: '{"loggedIn":true,"email":"owner@example.com"}' }; };
+  const execFile = async (bin, args, opts) => { seen.push({ args, opts }); return { stdout: '{"loggedIn":true,"authMethod":"claude.ai","email":"owner@example.com"}' }; };
   const { spawn, spawned } = fakeSpawn('claude', async ({ bridge, out, n }) => {
     if (n !== 1) return;
     out({ type: 'system', subtype: 'init', mcp_servers: [{ name: 'hands', status: 'connected' }] });
@@ -256,6 +259,26 @@ test('owner login: the provider runs the CLI and its status check on the owner\'
   assert.equal(seen.at(-1).opts.env.CLAUDE_CONFIG_DIR, operatorLayout(dir).config);
   rmSync(dir, { recursive: true, force: true });
   rmSync(own, { recursive: true, force: true });
+});
+
+test('owner login: only a claude.ai sign-in on the owner\'s dir counts; the isolated dir takes the CLI\'s word', async () => {
+  const dir = opDir();
+  let status = {};
+  const execFile = async () => ({ stdout: JSON.stringify(status) });
+  const mk = (claudeConfig) => createSubscriptionProvider({ name: 'claude-code' }, {
+    execFile, bins: { claude: '/fake/claude' }, brain: { ...brainFor(dir), ...(claudeConfig ? { claudeConfig } : {}) },
+  });
+  for (const [st, owner, isolated] of [
+    [{ loggedIn: true, authMethod: 'claude.ai' }, 'ready', 'ready'],
+    [{ loggedIn: true, authMethod: 'console' }, 'not_signed_in', 'ready'],
+    [{ loggedIn: true }, 'not_signed_in', 'ready'],
+    [{ loggedIn: false, authMethod: 'claude.ai' }, 'not_signed_in', 'not_signed_in'],
+  ]) {
+    status = st;
+    assert.equal(await mk('/home/owner/.claude').check(), owner, JSON.stringify(st));
+    assert.equal(await mk(null).check(), isolated, JSON.stringify(st));
+  }
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('event parsing and failure classification', () => {
