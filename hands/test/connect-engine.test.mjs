@@ -38,6 +38,8 @@ function setup() {
         riskInfo: () => ({ appRules: null, cdpPort: 9333, backUrl: null }), targetRect: () => null, act: async () => ({ ok: true }), checkGate: async () => ({ ok: true }), close: async () => {},
       }),
       watchRun: () => ({ close() {} }),
+      // an empty desktop, so the run does not need a live Hyprland (CI has none)
+      hypr: async (cmd) => (cmd === 'activewindow' ? null : []),
       peerOf: async () => peer.value,
       peerIs: (p, role) => p?.role === role,
       appendActivity: (e) => rec.activity.push(e),
