@@ -399,40 +399,42 @@ test('claude-code: second run reuses the process; a turn without a call → call
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('R2#13: the bridge offers the run\'s tools; a later run with other tools re-sends the list (list_changed)', async () => {
+test('R2#13: a later run with another tool set gets a fresh CLI, whose first list is that run\'s (probe 2026-12-28)', async () => {
+  // claude 2.1.358, probed with the real brain-mcp and an empty config dir: a list_changed sent with the
+  // task message (as the engine did) loses the race, and that turn's system/init still lists the old tools
+  // (3 of 3 at 0 ms; at 50 ms it won). Live: a Guide run then a Do run → "I have no click or key tools".
+  // So this fake snapshots the list the moment the task message arrives, with no grace period.
   const dir = opDir();
   const lists = [];
   let changed = 0;
-  let bridgeRef;
-  const { spawn } = fakeSpawn('claude', async ({ bridge, out, n }) => {
-    bridgeRef = bridge;
+  const { spawn, spawned } = fakeSpawn('claude', async ({ bridge, out, n }) => {
     if (n === 1) out({ type: 'system', subtype: 'init', mcp_servers: [{ name: 'hands', status: 'connected' }] });
-    // the list and the task message travel on different pipes; a real CLI re-lists on the notification
-    await new Promise((r) => setTimeout(r, 20));
     lists.push((await bridge.tools()).map((t) => t.name));
     await bridge.call('done', { say: 'ok' });
     out({ type: 'result', is_error: false, result: '' });
   }, { onToolsChanged: () => { changed += 1; } });
   const p = createSubscriptionProvider({ name: 'claude-code' }, { spawn, bins: { claude: '/fake/claude' }, brain: brainFor(dir) });
 
-  // run 1: Do for a brain without ERP access
-  assert.equal((await p.next({ history: [{ role: 'user', text: 'one' }], tools: toolsFor('do') })).call.name, 'done');
+  // run 1: Guide
+  assert.equal((await p.next({ history: [{ role: 'user', text: 'one' }], tools: toolsFor('guide') })).call.name, 'done');
   await p.close();
-  assert.deepEqual(lists[0], toolsFor('do').map((t) => t.name));
-  assert.ok(!lists[0].includes('erp_read'));
-  assert.equal(changed, 0);
+  assert.deepEqual(lists[0], ['highlight', 'ask', 'done', 'fail']);
 
-  // run 2 on the same long-lived CLI: Guide. The list is re-sent before the task message.
-  assert.equal((await p.next({ history: [{ role: 'user', text: 'two' }], tools: toolsFor('guide') })).call.name, 'done');
+  // run 2: Do. Another tool set → the warm CLI goes and a fresh one starts with Do's tools.
+  assert.equal((await p.next({ history: [{ role: 'user', text: 'two' }], tools: toolsFor('do') })).call.name, 'done');
   await p.close();
-  assert.equal(changed, 1);
-  assert.deepEqual(lists[1], ['highlight', 'ask', 'done', 'fail']);
-  assert.deepEqual((await bridgeRef.tools()).map((t) => t.name), ['highlight', 'ask', 'done', 'fail']);
+  assert.equal(spawned.length, 2, 'a fresh CLI for the new tool set');
+  assert.equal(spawned[0].child.killedWith, 'SIGTERM');
+  assert.deepEqual(lists[1], toolsFor('do').map((t) => t.name));
+  assert.ok(!lists[1].includes('erp_read'));
+  const cfg = (i) => JSON.parse(readFileSync(spawned[i].args[spawned[i].args.indexOf('--mcp-config') + 1], 'utf8'));
+  assert.ok(cfg(1).mcpServers.hands.env.HANDS_BRAIN_TOKEN, 'the fresh CLI has a bridge token');
 
-  // run 3: same tools again → nothing re-sent
-  await p.next({ history: [{ role: 'user', text: 'three' }], tools: toolsFor('guide') });
+  // run 3: the same tools again → the warm CLI stays
+  await p.next({ history: [{ role: 'user', text: 'three' }], tools: toolsFor('do') });
   await p.close();
-  assert.equal(changed, 1);
+  assert.equal(spawned.length, 2);
+  assert.equal(changed, 0, 'no list ever changes under a running CLI');
   await p.shutdown();
   rmSync(dir, { recursive: true, force: true });
 });

@@ -210,6 +210,11 @@ test('#3: on the desktop route a press nothing could read asks once; drags read 
   assert.equal(un.level, 'confirm');
   assert.equal(un.verified, false);
   assert.equal(un.card.title, 'Click in Chat?');
+  // 2026-12-28 live: with no label the card showed the raw window class ("Click in com.anthropic.Claude?")
+  const raw = desktopAssess({ kind: 'click_at', x: 1, y: 1, target: 'paper icon', effect: 'none' },
+    dctx({ appLabel: undefined, target: { ...EDITOR, cls: 'com.anthropic.Claude' } }));
+  assert.equal(raw.card.title, 'Click in Claude?');
+  assert.ok(!raw.card.detail.includes('com.anthropic'), raw.card.detail);
   assert.equal(desktopAssess({ kind: 'click_at', x: 1, y: 1, target: 'x', effect: 'none' }, dctx({ unverified: true, label: null })).level, 'confirm');
   assert.equal(desktopAssess({ kind: 'click_at', x: 1, y: 1, target: 'x', effect: 'none' }, dctx({ label: { source: 'atspi', text: 'Bold' } })).level, 'auto');
   assert.equal(desktopAssess({ kind: 'click_at', x: 1, y: 1, target: 'x', effect: 'none' }, dctx({ route: 'cdp' })).level, 'auto', 'the CDP route has its netgate');

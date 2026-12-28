@@ -20,8 +20,9 @@
 //   variables, no session bus (so the brain cannot reach the keyring).
 // - The only tools the CLI gets are the `hands` MCP server (brain-mcp.mjs),
 //   which offers the run's tools (the loop's toolsFor(mode, scope), R2#13) and
-//   relays each call here; a later run with other tools re-sends the list and the
-//   MCP server tells the CLI (tools/list_changed). Each call is
+//   relays each call here. A later claude run with another tool set gets a fresh CLI (toolKey): the
+//   CLI does re-list on tools/list_changed, but a list sent with the task message loses the race
+//   (probe 2026-12-28, claude 2.1.358). The list is still re-sent on a change. Each call is
 //   returned from next() as one ProviderTurn; the loop gates and acts on it and
 //   the tool result goes back on the following next(). The brain proposes, the
 //   engine decides; there is no confirm tool and no shell.
@@ -338,6 +339,11 @@ export function scopedCommand(file, args, env, baseEnv, { systemdRun = '/usr/bin
 
 const KINDS = { 'claude-code': 'claude', codex: 'codex' };
 
+/** A tool list's name set, order-free (what the CLI's turn can call). */
+export function toolKey(list) {
+  return [...new Set((list ?? []).map((t) => String(t?.name ?? '')))].sort().join('\n');
+}
+
 /** Constant-time token comparison. */
 function sameToken(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -412,10 +418,13 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
   const ownCalls = new WeakSet();
   /** What the bridge offers: the current run's tools (R2#13); all of toolDecls only before any run. */
   let offered = toolDecls;
+  /** Tool names of the claude process now running (as its MCP server first listed them), or null. */
+  let procTools = null;
   const toolsLine = () => `${JSON.stringify({ t: 'tools', tools: offered.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })) })}\n`;
+  const listFor = (list) => (Array.isArray(list) && list.length ? list : toolDecls);
   /** Offer `list` from now on; an open bridge is told at once (before the task message that uses it). */
   const offer = (list) => {
-    const next = Array.isArray(list) && list.length ? list : toolDecls;
+    const next = listFor(list);
     const same = next.length === offered.length && next.every((t, j) => t.name === offered[j].name);
     offered = next;
     if (!same && conn && !conn.destroyed) conn.write(toolsLine());
@@ -570,6 +579,7 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
     context = 0;
     await writeFile(layout.mcpConfig, mcpConfigJson({ nodePath, script, socket: layout.socket, token }), { mode: 0o600 });
     proc = run(bin, claudeArgs({ mcpConfig: layout.mcpConfig, model, effort, profile: deps.profile, ownerLogin: !!claudeConfig }), { cwd: layout.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    procTools = toolKey(offered);
     sent = 0;
     done = 0;
     attach(proc);
@@ -706,7 +716,9 @@ export function createSubscriptionProvider(settings = {}, deps = {}) {
         answerPending(ENDED_TEXT);
         if (kind === 'claude') {
           await drainOpenTurn();
-          if (proc && context >= CONTEXT_RESTART_TOKENS) {
+          // A fresh CLI for another tool set too: the running one would start this run's turn on the
+          // old list (a Guide run, then Do: "I have no click or key tools", 2026-12-28).
+          if (proc && (context >= CONTEXT_RESTART_TOKENS || toolKey(listFor(tools)) !== procTools)) {
             // Fresh conversation: the old process, its bridge link and its token all go.
             kill();
             conn?.destroy();

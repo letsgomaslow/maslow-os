@@ -140,7 +140,16 @@ export function appName(target, label) {
       // fall through
     }
   }
-  return unquote(safeText(id.slice(4), NAME_MAX)) || 'this app';
+  return unquote(safeText(friendlyClass(id.slice(4)), NAME_MAX)) || 'this app';
+}
+
+/**
+ * A window class as a person reads it: a reverse-DNS app id (three or more plain parts, as desktop
+ * entries name them: `com.anthropic.Claude`, `org.gnome.TextEditor`) shows its last part; any other
+ * class is kept (`firefox`, a Chrome app's `chrome-…__-Default`).
+ */
+function friendlyClass(cls) {
+  return /^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9][A-Za-z0-9-]*){2,}$/.test(cls) ? cls.slice(cls.lastIndexOf('.') + 1) : cls;
 }
 
 /**
