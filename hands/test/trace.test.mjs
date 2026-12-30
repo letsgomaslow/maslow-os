@@ -4,7 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, utimesSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, utimesSync, existsSync, readdirSync, mkdirSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -646,4 +646,162 @@ test('reading helpers: parseSince, summarize, resolveTraceId, markTrace', (t) =>
   assert.equal(m.rating, 'good');
   assert.ok(m.note.length <= 200);
   assert.equal(listTraces(d, { limit: 1 }).length, 1);
+});
+
+// ---------------------------------------------------------------- smoke-test fixes (2026-12-30)
+
+test('talk-over: the run\'s own turn is not over; spoken answers count apart from talking over', async (t) => {
+  const d = tmp(t);
+  const clock = clockAt();
+  let state = 'busy';
+  const tr = createTracer({ dir: d, clock, current: () => ({ id: RUN, state }), pid: 1 });
+  tr.begin(RUN, 'run', { turn: 'vt-A' });
+  clock.add(400);
+  tr.ambient('turn.final', { head: 'voice', chars: 9, turn: 'vt-A' }); // the start's own words, late
+  clock.add(1000);
+  tr.ambient('turn.final', { head: 'voice', chars: 9, turn: 'vt-B' }); // real talk-over while busy
+  tr.handled({ op: 'steer', head: 'voice', by: 'voice', before: { id: RUN, state: 'busy' }, ok: true, ms: 1 });
+  state = 'question';
+  clock.add(1000);
+  tr.handled({ op: 'answer', head: 'voice', by: 'voice', before: { id: RUN, state: 'question' }, ok: true, ms: 1 });
+  clock.add(300);
+  tr.ambient('turn.final', { head: 'voice', chars: 9 }); // the answer's words, after the answer, no turn id
+  state = 'card';
+  clock.add(2000);
+  tr.ambient('turn.final', { head: 'voice', chars: 3, turn: 'vt-C' });
+  clock.add(500);
+  tr.handled({ op: 'answer', head: 'voice', by: 'voice', before: { id: RUN, state: 'card' }, ok: true, ms: 1, turn: 'vt-C' });
+  state = 'question';
+  clock.add(30_000);
+  tr.ambient('turn.final', { head: 'voice', chars: 12, turn: 'vt-D' }); // spoke over a question: a steer, no answer
+  tr.end(RUN, { outcome: 'done' });
+  await tr.flush();
+  writeFileSync(join(d, `${RUN}.jsonl`), JSON.stringify({ t: clock.t, ev: 'mark', rating: 'good', by: 'cli' }) + '\n', { flag: 'a' });
+  const r = lines(join(d, `${RUN}.jsonl`));
+  const end = r.find((x) => x.ev === 'end');
+  assert.equal(end.turns, 5);
+  assert.deepEqual(end.turns_over, { busy: 1, question: 1 });
+  assert.equal(end.turns_answered, 2);
+  assert.equal(r.find((x) => x.ev === 'utterance.handled' && x.turn === 'vt-C').op, 'answer', 'the answer carries its turn id');
+  const s = summarize(r);
+  assert.equal(s.turns_over, 2);
+  assert.equal(s.turns_answered, 2);
+  assert.equal(s.events, r.length - 3, 'events: neither the header, the end record nor marks');
+  assert.equal(s.events, end.events);
+  // a run whose only non-idle words were its own start and an answer is not --busy
+  const r2 = 'r-0000abce';
+  state = 'busy';
+  tr.begin(r2, 'run', { turn: 'vt-E' });
+  tr.ambient('turn.final', { head: 'voice', turn: 'vt-E', chars: 4 });
+  state = 'question';
+  tr.ambient('turn.final', { head: 'voice', chars: 4 });
+  tr.handled({ op: 'answer', head: 'voice', by: 'voice', before: { id: r2, state: 'question' }, ok: true, ms: 1 });
+  tr.end(r2, { outcome: 'done' });
+  await tr.flush();
+  const rows = listTraces(d, { busy: true, now: clock.t });
+  assert.deepEqual(rows.map((x) => x.id), [RUN]);
+});
+
+test('experiment id: the first engine-day header after start carries it (no race)', async (t) => {
+  const d = tmp(t);
+  writeFileSync(join(d, 'experiment'), 'expB\n');
+  const clock = clockAt(new Date(2026, 11, 30, 9).getTime());
+  const tr = createTracer({ dir: d, clock, pid: 9 });
+  tr.engineStart();
+  await tr.flush();
+  assert.equal(lines(join(d, 'e-20261230-9.jsonl'))[0].experiment, 'expB');
+  // a run that begins before any engine start reads it too
+  const d2 = tmp(t);
+  writeFileSync(join(d2, 'experiment'), 'expC\n');
+  const tr2 = createTracer({ dir: d2, clock, pid: 9 });
+  tr2.begin(RUN, 'run', {});
+  await tr2.flush();
+  assert.equal(lines(join(d2, `${RUN}.jsonl`))[0].experiment, 'expC');
+});
+
+test('heard_ms: only 0 <= heard_ms < 1 hour is kept; anything else is flagged', async (t) => {
+  const d = tmp(t);
+  const tr = createTracer({ dir: d, pid: 1 });
+  tr.begin(RUN, 'run', {});
+  tr.event(RUN, 'turn.final', { heard_ms: 250 });
+  tr.event(RUN, 'turn.final', { heard_ms: 1796861110730.499 });
+  tr.event(RUN, 'turn.final', { heard_ms: -40 });
+  tr.event(RUN, 'said', { heard_ms: 3600_000 });
+  tr.handled({ op: 'steer', head: 'voice', by: 'voice', before: { id: RUN, state: 'busy' }, ok: true, ms: 1, heard_ms: 5e12 });
+  await tr.flush();
+  const r = lines(join(d, `${RUN}.jsonl`)).slice(1);
+  assert.deepEqual(r.map((x) => x.heard_ms ?? null), [250, null, null, null, null]);
+  assert.deepEqual(r.map((x) => x.heard_bad ?? false), [false, true, true, true, true]);
+});
+
+test('file modes: an existing trace file is made 0600 on the first append, and by mark', async (t) => {
+  const d = tmp(t);
+  const file = join(d, `${RUN}.jsonl`);
+  writeFileSync(file, '', { mode: 0o644 });
+  chmodSync(file, 0o644);
+  const tr = createTracer({ dir: d, pid: 1 });
+  tr.begin(RUN, 'run', {});
+  await tr.flush();
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  chmodSync(file, 0o644);
+  markTrace(d, RUN, { rating: 'good' });
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
+test('prune: a run by its header\'s date (a recent mark does not keep it); an engine day by its name only', async (t) => {
+  const d = tmp(t);
+  const clock = clockAt();
+  const put = (id, t0) => writeFileSync(join(d, `${id}.jsonl`), JSON.stringify({ v: TRACE_V, trace_id: id, kind: 'run', t: t0 }) + '\n');
+  const oldRun = 'r-bbbbbbbb';
+  const newRun = 'r-cccccccc';
+  put(oldRun, clock.t - 100 * 86400_000);
+  markTrace(d, oldRun, { rating: 'bad', now: clock.t }); // recent mtime
+  put(newRun, clock.t - 86400_000);
+  const past = (clock.t - (TRACE_KEEP_DAYS + 5) * 86400_000) / 1000;
+  utimesSync(join(d, `${newRun}.jsonl`), past, past); // old mtime, recent header
+  const x = new Date(clock.t);
+  const today = `e-${x.getFullYear()}${String(x.getMonth() + 1).padStart(2, '0')}${String(x.getDate()).padStart(2, '0')}-55`;
+  writeFileSync(join(d, `${today}.jsonl`), '{}\n');
+  utimesSync(join(d, `${today}.jsonl`), past, past);
+  const tr = createTracer({ dir: d, clock, pid: 1 });
+  assert.equal(await tr.prune(), 1);
+  assert.equal(existsSync(join(d, `${oldRun}.jsonl`)), false, '100-day-old run removed despite a recent mark');
+  assert.equal(existsSync(join(d, `${newRun}.jsonl`)), true, 'recent header kept despite an old mtime');
+  assert.equal(existsSync(join(d, `${today}.jsonl`)), true, 'today\'s engine day kept despite an old mtime');
+});
+
+test('maslow-trace: a reader that closes early (| head) is not an EPIPE crash', async (t) => {
+  const d = tmp(t);
+  const env = { MASLOW_HANDS_STATE_DIR: join(d, 'state') };
+  const dir = traceDir(env);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const now = Date.now();
+  const recs = [{ v: TRACE_V, trace_id: RUN, kind: 'run', t: now, profile: 'laptop' }];
+  for (let i = 0; i < 4000; i++) recs.push({ t: now + i, ev: 'step', n: i, phase: 'act', kind: 'click', risk: 'auto' });
+  writeFileSync(join(dir, `${RUN}.jsonl`), recs.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const { spawn } = await import('node:child_process');
+  for (const args of [['show', RUN, '--json'], ['show', RUN]]) {
+    const child = spawn(process.execPath, [BIN, ...args], { env: { ...env, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (b) => { err += b; });
+    child.stdout.once('data', () => child.stdout.destroy());
+    const code = await new Promise((r) => child.on('close', (c) => r(c)));
+    assert.equal(err, '', `${args.join(' ')}: nothing on stderr`);
+    assert.equal(code, 0, args.join(' '));
+  }
+});
+
+test('brain.turn: a refused or invalid tool call is ok:false with a code', async (t) => {
+  const d = tmp(t);
+  const tr = createTracer({ dir: d, profile: () => 'kiosk', pid: 1 });
+  const h = manager({ trace: tr, calls: [
+    call('ask', { say: 'Which?', options: ['Nowhere on the page', 'Also not there'] }),
+    call('frobnicate', {}),
+    call('done', { say: 'ok' }),
+  ] });
+  const { run } = h.m.start(null, { goal: 'pick one', mode: 'do', origin: { by: 'cli' } });
+  await until(() => h.types().some((x) => x === 'done' || x === 'failed' || x === 'stopped'));
+  await tr.flush();
+  const turns = lines(join(d, `${run}.jsonl`)).filter((x) => x.ev === 'brain.turn');
+  assert.deepEqual(turns.map((x) => [x.tool, x.ok, x.code ?? null]), [['ask', false, 'ASK_REFUSED'], ['frobnicate', false, 'TOOL_INVALID'], ['done', true, null]]);
 });

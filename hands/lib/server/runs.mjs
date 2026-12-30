@@ -1597,6 +1597,8 @@ export class RunManager {
         return this.#confirm(run, a);
       },
       ask: (action, snapshot) => this.#ask(run, action, snapshot),
+      // trace.v1: whether #ask would refuse this card (R2#10), so the brain turn is traced as refused
+      askOk: (action, snapshot) => questionCard(action?.options, snapshot) !== null,
       // R2#13: erp_read is offered only to a brain this audience may give ERP data (paid tier).
       erpTools: !!b.erpRead && erpTierOk(brainRow(settingsNow())?.dataTier),
       erpRead: b.erpRead ? async (read) => {

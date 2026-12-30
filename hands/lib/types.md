@@ -287,7 +287,22 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
  *  ev: intent.accepted, brain, setup.done, brain.turn, step, card.shown|answered|withdrawn|expired|closed|skipped,
  *  question.*, steered, steer.delivered, stop.requested, forced, run.paused|resumed, waiting.touch(_end),
  *  run.done|failed|stopped, utterance.handled, turn.final, turn.text, said, reply.first_audio, barge_in,
- *  live.tool|open|end|fallback, live_confirm.shown|answered|withdrawn, engine.start|stop, end, mark */
+ *  live.tool|open|end|fallback, live_confirm.shown|answered|withdrawn, engine.start|stop, end, mark
+ *  heard_ms is kept only in [0, 1 h); anything else is dropped and the event gets heard_bad:true.
+ *  brain.turn {ms, steered, ok, tool, code?}: ok:false when the provider failed (its code, PROVIDER, or ABORTED for a stop) or the
+ *  tool check refused the call: NO_TOOL, TOOL_INVALID (not offered, bad arguments), ASK_REFUSED.
+ *  utterance.handled {op, head, by, ok, code?, ms, heard_ms?, turn?, run_state}: turn is the Voice turn id. */
+/** The `end` record of a run trace (and of an engine-day trace). turns: every turn.final; turns_over:
+ *  {state: n} the person spoke over the run (not its own start turn, not a spoken answer);
+ *  turns_answered: turn.finals paired with an `answer` by voice (by turn id, else the nearest within
+ *  15 s). events: event lines written (not the header, the end record or marks).
+ *  Known gap: Voice's `said` carries no turn id (patch level 7), so a `said` that comes after the run
+ *  ended lands in the engine-day trace and is not joined to the run by `show`. */
+/** @typedef {{t:number, ev:'end', outcome?:string, ms_total:number, ms_accepted:number|null,
+ *             ms_first_step:number|null, ms_first_said:number|null, steps:number, turns:number,
+ *             turns_over:Record<string, number>, turns_answered:number, steers:number, cards_withdrawn:number,
+ *             cards_reoffered:number, cards_expired:number, events:number, dropped:number,
+ *             mem:{rss:number|null, free:number|null}}} TraceEnd */
 
 /** brain-terms.jsonl (§13), written by Hub, read by the brain router. */
 /** @typedef {{ts:string, operator:string, brain:string, termsVersion:string, termsUrlHash:string}} TermsAcceptance */

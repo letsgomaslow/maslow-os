@@ -20,8 +20,8 @@
 //   local, 30 days); on a kiosk, or whenever the profile cannot be read, only their length is.
 // - Files older than TRACE_KEEP_DAYS are removed at engine start and at most once a day after.
 
-import { mkdir, appendFile, readdir, stat, unlink, chmod, readFile } from 'node:fs/promises';
-import { readFileSync, readdirSync, appendFileSync, existsSync } from 'node:fs';
+import { mkdir, appendFile, readdir, stat, unlink, chmod, readFile, open as openFile } from 'node:fs/promises';
+import { readFileSync, readdirSync, appendFileSync, existsSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { freemem } from 'node:os';
 import { traceDir, isPackagedInstall, PACKAGED_SOURCE } from './paths.mjs';
@@ -45,6 +45,13 @@ export const TEXT_EVENTS = Object.freeze(['turn.final', 'turn.text']);
 export const RUN_STATES = Object.freeze(['idle', 'busy', 'card', 'question', 'paused', 'waiting_touch']);
 /** Experiment id: `MASLOW_TRACE_EXPERIMENT`, else the first line of `<traceDir>/experiment`. */
 export const EXPERIMENT_RE = /^[A-Za-z0-9._-]{1,40}$/;
+/** `heard_ms` (how long ago the head heard it) is kept only in [0, HEARD_MS_MAX); else `heard_bad`. */
+export const HEARD_MS_MAX = 3600_000;
+/**
+ * A spoken answer (an `answer` request by voice) pairs with a `turn.final` that carries its turn id,
+ * else with the nearest unpaired one at most this far away in time (question answers carry no id).
+ */
+export const ANSWER_PAIR_MS = 15_000;
 /** Events that count as the first spoken reply of a trace (Voice's `said`, Hands Live's first audio). */
 const SAID_EVENTS = new Set(['said', 'reply.first_audio']);
 
@@ -167,7 +174,7 @@ export function buildInfo({ version, packaged = isPackagedInstall(), readSource 
  */
 export function createTracer({
   env = process.env, clock = Date, profile = () => 'kiosk', models = () => null, flags = () => null, build = null,
-  current = () => null, mem = defaultMem, fs = { mkdir, appendFile, readdir, stat, unlink, chmod, readFile },
+  current = () => null, mem = defaultMem, fs = { mkdir, appendFile, readdir, stat, unlink, chmod, readFile, open: openFile, readFileSync },
   debug = logDebug, pid = process.pid, dir = traceDir(env),
 } = {}) {
   /** id -> the open trace's state (file, start, profile, summary counters). */
@@ -178,6 +185,8 @@ export function createTracer({
   let lastPrune = -Infinity;
   let experiment = null;
   let experimentAt = -Infinity;
+  /** Files this writer has made 0600 (a file that already existed may have had another mode). */
+  const secured = new Set();
 
   const now = () => {
     try {
@@ -219,7 +228,7 @@ export function createTracer({
     }
   };
 
-  function write(file, record, created) {
+  function write(file, record) {
     let line;
     try {
       line = JSON.stringify(record) + '\n';
@@ -234,7 +243,10 @@ export function createTracer({
         dirReady = true;
       }
       await fs.appendFile(file, line, { mode: 0o600 });
-      if (created) await fs.chmod(file, 0o600).catch(() => {});
+      if (!secured.has(file)) {
+        await fs.chmod(file, 0o600).catch(() => {});
+        secured.add(file);
+      }
       failing = false;
     }).catch((e) => {
       dirReady = false;
@@ -242,21 +254,67 @@ export function createTracer({
     });
   }
 
+  const envExperiment = () => (typeof env.MASLOW_TRACE_EXPERIMENT === 'string' && EXPERIMENT_RE.test(env.MASLOW_TRACE_EXPERIMENT)
+    ? env.MASLOW_TRACE_EXPERIMENT : null);
+  const firstLine = (text) => {
+    const first = String(text).split('\n')[0].trim();
+    return EXPERIMENT_RE.test(first) ? first : null;
+  };
   async function readExperiment() {
-    if (typeof env.MASLOW_TRACE_EXPERIMENT === 'string' && EXPERIMENT_RE.test(env.MASLOW_TRACE_EXPERIMENT)) return env.MASLOW_TRACE_EXPERIMENT;
+    const e = envExperiment();
+    if (e) return e;
     try {
-      const first = String(await fs.readFile(join(dir, 'experiment'), 'utf8')).split('\n')[0].trim();
-      return EXPERIMENT_RE.test(first) ? first : null;
+      return firstLine(await fs.readFile(join(dir, 'experiment'), 'utf8'));
     } catch {
       return null;
     }
   }
-  /** Refresh the cached experiment id in the background (at most once a minute); the next trace gets it. */
-  function refreshExperiment(force = false) {
+  /** The experiment id now, read at once (a file of one short line): engine start and the first header. */
+  function readExperimentNow() {
+    experimentAt = now();
+    const e = envExperiment();
+    if (e) {
+      experiment = e;
+      return;
+    }
+    try {
+      experiment = firstLine((fs.readFileSync ?? readFileSync)(join(dir, 'experiment'), 'utf8'));
+    } catch {
+      experiment = null;
+    }
+  }
+  /**
+   * The cached experiment id: read at once the first time (so no header misses it), then refreshed
+   * in the background at most once a minute (the next trace gets a change).
+   */
+  function refreshExperiment() {
+    if (experimentAt === -Infinity) return readExperimentNow();
     const t = now();
-    if (!force && t - experimentAt < 60_000) return;
+    if (t - experimentAt < 60_000) return undefined;
     experimentAt = t;
     readExperiment().then((x) => { experiment = x; }, () => {});
+    return undefined;
+  }
+
+  /** A run trace's start time from its header line; null when it cannot be read. */
+  async function headerTime(file) {
+    try {
+      let text;
+      if (typeof fs.open === 'function') {
+        const h = await fs.open(file, 'r');
+        try {
+          const buf = Buffer.alloc(16384);
+          const { bytesRead } = await h.read(buf, 0, buf.length, 0);
+          text = buf.subarray(0, bytesRead).toString('utf8');
+        } finally {
+          await h.close();
+        }
+      } else text = String(await fs.readFile(file, 'utf8'));
+      const r = JSON.parse(text.split('\n')[0]);
+      return r?.v === TRACE_V && Number.isFinite(r.t) ? r.t : null;
+    } catch {
+      return null;
+    }
   }
 
   async function pruneNow() {
@@ -282,8 +340,14 @@ export function createTracer({
         open.delete(id);
       }
       try {
-        const st = await fs.stat(join(dir, name));
-        if (dayOld || st.mtimeMs < cutoff) {
+        // a run trace by the start in its header (a later `mark` appends and must not keep it
+        // alive); its mtime only when the header cannot be read
+        let old = dayOld;
+        if (dayEnd === null) {
+          const t0 = await headerTime(join(dir, name));
+          old = t0 !== null ? t0 < cutoff : (await fs.stat(join(dir, name))).mtimeMs < cutoff;
+        }
+        if (old) {
           await fs.unlink(join(dir, name));
           removed += 1;
         }
@@ -312,7 +376,7 @@ export function createTracer({
       max: kind === 'engine' ? MAX_ENGINE_EVENTS : MAX_RUN_EVENTS,
       acceptedAt: null, firstStepAt: null, firstSaidAt: null, steps: 0,
       cards: new Map(), withdrawn: [], steersAt: [], nSteer: 0, nWithdrawn: 0, nReoffered: 0, nExpired: 0,
-      over: {}, turns: 0,
+      turns: 0, turn: typeof ctx.turn === 'string' && ctx.turn ? ctx.turn : null, finals: [], answers: [],
     };
     open.set(id, st);
     let m = null;
@@ -328,7 +392,7 @@ export function createTracer({
       v: TRACE_V, trace_id: id, kind, t, profile: prof,
       build: cleanFields(build ?? {}), models: cleanFields(m ?? {}), flags: cleanFields(f ?? {}),
       experiment, mem: memNow(), ...cleanFields(rest),
-    }, true);
+    });
   }
 
   function engineId() {
@@ -355,8 +419,53 @@ export function createTracer({
     if (SAID_EVENTS.has(ev) && st.firstSaidAt === null) st.firstSaidAt = t;
     if (ev === 'turn.final') {
       st.turns += 1;
-      if (rec.run_state && rec.run_state !== 'idle') st.over[rec.run_state] = (st.over[rec.run_state] ?? 0) + 1;
+      // the words that started this run (Voice often sends its final transcript after the start)
+      // are not speaking over it
+      const own = st.turn !== null && rec.turn === st.turn;
+      if (rec.run_state && rec.run_state !== 'idle' && !own) {
+        st.finals.push({ t, state: rec.run_state, turn: typeof rec.turn === 'string' ? rec.turn : null });
+      }
     }
+    if (ev === 'utterance.handled' && rec.op === 'answer' && rec.by === 'voice') {
+      st.answers.push({ t, turn: typeof rec.turn === 'string' ? rec.turn : null });
+    }
+  }
+
+  /**
+   * The person's words while the run was not idle, split: a spoken answer to a card or question
+   * (paired with an `answer` request by voice: by turn id, else the nearest within ANSWER_PAIR_MS)
+   * is `answered`; the rest is talking over, by what the run was doing.
+   */
+  function talkOver(st) {
+    const over = {};
+    let answered = 0;
+    const answers = st.answers.map((a) => ({ ...a, used: false }));
+    const finals = st.finals.map((f) => ({ ...f, answer: false }));
+    for (const f of finals) {
+      if (!f.turn) continue;
+      const a = answers.find((x) => !x.used && x.turn === f.turn);
+      if (a) {
+        a.used = true;
+        f.answer = true;
+      }
+    }
+    for (const a of answers) {
+      if (a.used) continue;
+      let best = null;
+      for (const f of finals) {
+        if (f.answer || (a.turn && f.turn) || Math.abs(f.t - a.t) > ANSWER_PAIR_MS) continue;
+        if (!best || Math.abs(f.t - a.t) < Math.abs(best.t - a.t)) best = f;
+      }
+      if (best) {
+        a.used = true;
+        best.answer = true;
+      }
+    }
+    for (const f of finals) {
+      if (f.answer) answered += 1;
+      else over[f.state] = (over[f.state] ?? 0) + 1;
+    }
+    return { over, answered };
   }
 
   function event(id, ev, fields = {}) {
@@ -368,6 +477,11 @@ export function createTracer({
     }
     st.n += 1;
     const rec = { t: now(), ev, ...cleanFields(fields) };
+    // a head's clock in other units (seconds, not ms) or far off: never a latency
+    if ('heard_ms' in rec && !(typeof rec.heard_ms === 'number' && rec.heard_ms >= 0 && rec.heard_ms < HEARD_MS_MAX)) {
+      delete rec.heard_ms;
+      rec.heard_bad = true;
+    }
     const raw = fields && typeof fields.text === 'string' ? fields.text : null;
     if (raw !== null) {
       if (!Number.isSafeInteger(rec.chars)) rec.chars = Array.from(raw).length;
@@ -379,7 +493,7 @@ export function createTracer({
       }
     }
     account(st, ev, rec);
-    write(st.file, rec, false);
+    write(st.file, rec);
   }
 
   /** An event that belongs to whatever is going on: the active run's trace, else the engine-day trace. */
@@ -453,14 +567,15 @@ export function createTracer({
     if (!st) return;
     const t = now();
     const rel = (x) => (x === null ? null : x - st.t0);
+    const talk = talkOver(st);
     open.delete(id);
     write(st.file, {
       t, ev: 'end', ...cleanFields(fields),
       ms_total: t - st.t0, ms_accepted: rel(st.acceptedAt), ms_first_step: rel(st.firstStepAt), ms_first_said: rel(st.firstSaidAt),
-      steps: st.steps, turns: st.turns, turns_over: { ...st.over }, steers: st.nSteer,
+      steps: st.steps, turns: st.turns, turns_over: talk.over, turns_answered: talk.answered, steers: st.nSteer,
       cards_withdrawn: st.nWithdrawn, cards_reoffered: st.nReoffered, cards_expired: st.nExpired,
       events: st.n, dropped: st.dropped, mem: memNow(),
-    }, false);
+    });
   }
 
   /**
@@ -468,8 +583,9 @@ export function createTracer({
    * arrived. A start that made a run goes into that run's trace; else the trace of the run that
    * was going on, else the engine day's.
    */
-  function handled({ op, head, by, before = null, ok, code, ms, run, heard_ms } = {}) {
-    const fields = { op, head, by, ok: ok === true, ...(code ? { code } : {}), ms, ...(Number.isFinite(heard_ms) ? { heard_ms } : {}) };
+  function handled({ op, head, by, before = null, ok, code, ms, run, heard_ms, turn } = {}) {
+    const fields = { op, head, by, ok: ok === true, ...(code ? { code } : {}), ms, ...(heard_ms !== undefined ? { heard_ms } : {}),
+      ...(typeof turn === 'string' && turn ? { turn } : {}) };
     if (op === 'start' && ok && open.has(run)) return event(run, 'utterance.handled', { ...fields, run_state: 'idle' });
     if (before?.id && open.has(before.id)) return event(before.id, 'utterance.handled', { ...fields, run_state: before.state });
     return event(engineId(), 'utterance.handled', { ...fields, run_state: before?.state ?? 'idle' });
@@ -486,7 +602,7 @@ export function createTracer({
     handled: guard(handled),
     /** Engine start: the memory reading, the experiment id and a prune. */
     engineStart: guard((fields = {}) => {
-      refreshExperiment(true);
+      readExperimentNow();
       ambient('engine.start', { ...fields, mem: memNow() });
       maybePrune(true);
     }),
@@ -568,7 +684,8 @@ export function summarize(records) {
     ms_total: end?.ms_total ?? null, ms_first_step: end?.ms_first_step ?? null, ms_first_said: end?.ms_first_said ?? null,
     steps: end?.steps ?? null, turns: end?.turns ?? records.filter((r) => r.ev === 'turn.final').length,
     turns_over: over, steers: end?.steers ?? 0, cards_withdrawn: (end?.cards_withdrawn ?? 0) + liveWithdrawn,
-    cards_reoffered: end?.cards_reoffered ?? 0, events: records.length - 1,
+    turns_answered: Number(end?.turns_answered) || 0,
+    cards_reoffered: end?.cards_reoffered ?? 0, events: records.slice(1).filter((r) => r.ev !== 'end' && r.ev !== 'mark').length,
     rating: mark?.rating ?? null, marks: marks.length,
   };
   s.failed = FAILED_OUTCOMES.has(s.outcome) || (s.outcome === 'stopped' && FAILED_STOPS.has(s.by)) || BAD_RATINGS.has(String(s.rating));
@@ -662,5 +779,8 @@ export function markTrace(dir, id, { rating, note, by = 'cli', now: at = Date.no
   if (r === undefined && !n) throw new Error('mark needs --rating or --note');
   const record = { t: at, ev: 'mark', ...(r ? { rating: r } : {}), ...(n ? { note: n } : {}), by: /^[a-z]{1,10}$/.test(by) ? by : 'cli' };
   fs.appendFileSync(file, JSON.stringify(record) + '\n', { mode: 0o600 });
+  try {
+    (fs.chmodSync ?? chmodSync)(file, 0o600);
+  } catch { /* the mark is written; the mode stays as it was */ }
   return record;
 }

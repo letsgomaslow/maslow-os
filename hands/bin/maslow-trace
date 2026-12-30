@@ -4,7 +4,9 @@
 //   "$NODE" bin/maslow-trace list [--failed] [--corrected] [--busy] [--since 7d] [--all] [--limit N] [--json]
 //       --failed     failed or blocked, stopped by the time cap or idle, or marked bad (or 1-2)
 //       --corrected  the person changed the task while it ran (an instruction, a card withdrawn)
-//       --busy       the person spoke while the run was busy, waiting on a card or question, or paused
+//       --busy       the person spoke over the run: while it was busy, showed a card or question, or was
+//                    paused. Spoken answers to a card or question (turns_answered) and the words that
+//                    started the run do not count.
 //       --all        engine-day traces (what happened with no run) too
 //   "$NODE" bin/maslow-trace show [ID|latest] [--json]
 //   "$NODE" bin/maslow-trace mark [ID|latest] [--rating good|bad|1-5] [--note TEXT] [--json]
@@ -58,7 +60,7 @@ function listLine(s) {
   const what = s.kind === 'run' ? `${s.source ?? '?'}/${s.mode ?? '?'}` : 'engine';
   const outcome = s.kind === 'run' ? `${s.outcome}${s.code ? ` ${s.code}` : ''}${s.by ? ` by ${s.by}` : ''}` : `${s.events} events`;
   const extra = [
-    s.turns_over ? `spoke-over ${s.turns_over}` : '', s.steers ? `steers ${s.steers}` : '',
+    s.turns_over ? `spoke-over ${s.turns_over}` : '', s.turns_answered ? `answered ${s.turns_answered}` : '', s.steers ? `steers ${s.steers}` : '',
     s.cards_withdrawn ? `withdrawn ${s.cards_withdrawn}` : '', s.cards_reoffered ? `re-offered ${s.cards_reoffered}` : '',
     s.rating ? `rated ${s.rating}` : '', s.experiment ? `exp ${s.experiment}` : '',
   ].filter(Boolean).join(', ');
@@ -123,5 +125,27 @@ function main(argv) {
     return fail(e?.message ?? 'failed');
   }
 }
+
+// A reader that closes early (`maslow-trace show --json | head -3`) is not an error: stop quietly.
+let closed = false;
+process.stdout.on('error', (e) => {
+  if (e?.code !== 'EPIPE') throw e;
+  if (!closed) {
+    closed = true;
+    process.exit(0);
+  }
+});
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...rest) => {
+  if (closed || process.stdout.destroyed) return false;
+  try {
+    return write(chunk, ...rest);
+  } catch (e) {
+    if (e?.code !== 'EPIPE') throw e;
+    closed = true;
+    process.exit(0);
+  }
+  return false;
+};
 
 process.exitCode = main(process.argv.slice(2));

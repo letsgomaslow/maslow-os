@@ -935,6 +935,8 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
           code: ok ? undefined : typeof e?.code === 'string' && /^[A-Z_]{1,40}$/.test(e.code) ? e.code : 'ERROR',
           ms: Math.round(performance.now() - t0), run: res?.run,
           heard_ms: Number.isFinite(req?.heard_at) ? clock.now() - req.heard_at : undefined,
+          // the Voice turn id, so a spoken answer pairs with its turn.final (an id, never words)
+          turn: typeof req?.turn_id === 'string' ? req.turn_id : typeof req?.origin?.turn === 'string' ? req.origin.turn : undefined,
         });
       } catch { /* tracing is best effort */ }
     };

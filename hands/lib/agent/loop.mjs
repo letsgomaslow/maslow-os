@@ -610,15 +610,33 @@ export async function runLoop({ goal, mode, deps }) {
           turn = await d.provider.next({ system, history, tools, signal: d.signal, turnInfo,
             ...(typeof d.providerWait === 'function' ? { onWait: d.providerWait } : {}) });
         } catch (e) {
-          noteTurn({ ms: Math.round(performance.now() - turnStart), steered, ok: false });
+          noteTurn({ ms: Math.round(performance.now() - turnStart), steered, ok: false, code: d.signal?.aborted ? 'ABORTED' : codeOf(e) ?? 'PROVIDER' });
           checkStop();
           return finish({ ok: false, code: codeOf(e) ?? 'PROVIDER', reason: safeText(e?.error ?? 'error', 40), say: "I couldn't reach my brain." });
         }
-        noteTurn({ ms: Math.round(performance.now() - turnStart), steered, ok: true, tool: typeof turn?.call?.name === 'string' && /^[a-z_]{1,32}$/.test(turn.call.name) ? turn.call.name : null });
+        // trace.v1: the turn is noted once its call is judged: a call the tool check refuses (no
+        // call, a tool not offered, bad arguments, a question card with no valid option) is ok:false
+        const turnSeen = { ms: Math.round(performance.now() - turnStart), steered,
+          tool: typeof turn?.call?.name === 'string' && /^[a-z_]{1,32}$/.test(turn.call.name) ? turn.call.name : null };
+        let turnNoted = false;
+        const noteCall = (code) => {
+          if (turnNoted) return;
+          turnNoted = true;
+          noteTurn({ ...turnSeen, ok: !code, ...(code ? { code } : {}) });
+        };
         tokens += (turn?.usage?.inputTokens ?? 0) + (turn?.usage?.outputTokens ?? 0);
-        if (tokens > budgets.maxTokens) return finish({ ok: false, code: 'MAX_TOKENS', say: 'That took too much thinking.' });
-        checkStop();
+        if (tokens > budgets.maxTokens) {
+          noteCall();
+          return finish({ ok: false, code: 'MAX_TOKENS', say: 'That took too much thinking.' });
+        }
+        try {
+          checkStop();
+        } catch (e) {
+          noteCall();
+          throw e;
+        }
         if (!turn?.call) {
+          noteCall('NO_TOOL');
           lastResult = { ok: false, error: 'You must call exactly one tool.' };
           if (++failed >= MAX_FAILED_ACTS) return finish({ ok: false, code: 'ACT_FAILED', say: "I couldn't work that out." });
           continue;
@@ -631,12 +649,18 @@ export async function runLoop({ goal, mode, deps }) {
         const conv = tools.some((t) => t.name === callName) ? toAction(turn.call, { extraNames, allowedSites: d.allowedSites?.() ?? [], open: d.open?.() === true, profile: d.profile })
           : { error: `${safeText(callName, 30)} is not available in this mode` };
         if (conv.error) {
+          noteCall('TOOL_INVALID');
           lastResult = { ok: false, error: conv.error };
           history.push({ role: 'tool', name: callName, result: lastResult });
           if (++failed >= MAX_FAILED_ACTS) return finish({ ok: false, code: 'ACT_FAILED', say: "I couldn't work that out." });
           continue;
         }
         action = conv.action;
+        let askOk = true;
+        try {
+          askOk = action.kind !== 'ask' || (!!d.ask && d.askOk?.(action, snapshot) !== false);
+        } catch { /* tracing is best effort */ }
+        noteCall(askOk ? undefined : 'ASK_REFUSED');
       }
 
       // ---- end tools
