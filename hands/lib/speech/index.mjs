@@ -57,12 +57,13 @@ export const SPEECH_ERRORS = Object.freeze(['no_key', 'keyring_locked', 'no_mic'
  *          readKey?:() => Promise<{state:string, key?:string}>, exists?:(p:string) => boolean,
  *          timers?:{setTimeout:Function, clearTimeout:Function},
  *          deliver:(text:string) => Promise<unknown>|unknown, onChange?:(view:object) => void,
- *          log?:{info:Function}}} o
+ *          log?:{info:Function}, trace?:(ev:string, fields:object) => void}} o
+ *   trace: trace.v1 events (turn.final, said); observe only
  */
 export function createSpeech({
   settings, env = process.env, spawn = nodeSpawn, fetch: fetchFn = globalThis.fetch,
   readKey = keyReader(PROVIDER_INFO.openrouter.keyAccount), exists = existsSync,
-  timers = { setTimeout, clearTimeout }, deliver, onChange = () => {}, log,
+  timers = { setTimeout, clearTimeout }, deliver, onChange = () => {}, log, trace = null,
 }) {
   let state = 'idle';
   let heard = null;
@@ -73,6 +74,12 @@ export function createSpeech({
   let gen = 0;
   /** What Hands is saying now: {ac, player}, or null. */
   let talk = null;
+  /** trace.v1 (lib/trace.mjs, via engine.mjs): observe only. */
+  const note = (ev, fields) => {
+    try {
+      trace?.(ev, fields);
+    } catch { /* tracing is best effort */ }
+  };
 
   const cfg = () => {
     try {
@@ -137,6 +144,8 @@ export function createSpeech({
     }
     if (g !== gen) return;
     if (!text) return fail('no_speech');
+    // the person's words (kept on the laptop profile only; push-to-talk is desktop only anyway)
+    note('turn.final', { head: 'ptt', text });
     set({ state: 'transcribing', heard: text.slice(0, SPEECH_HEARD_MAX), error: null });
     try {
       await deliver(text);
@@ -218,6 +227,8 @@ export function createSpeech({
       hush();
       const me = { ac: new AbortController(), player: null };
       talk = me;
+      // a run's own line (done, failed, a question): its length only
+      note('said', { head: 'engine_tts', chars: text.length });
       set({ state: 'speaking' });
       let ok = false;
       try {

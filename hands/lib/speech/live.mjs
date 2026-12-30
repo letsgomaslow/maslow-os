@@ -308,7 +308,8 @@ export function toolError(e) {
  *          estimateUsdPerMin?:number|null,
  *          timers?:{setTimeout:Function, clearTimeout:Function}, clock?:{now:() => number},
  *          env?:object, exists?:(p:string) => boolean, validate?:Function, latencyMs?:number,
- *          log?:{info:Function}, onChange?:(view:object) => void}} d
+ *          log?:{info:Function}, onChange?:(view:object) => void, trace?:(ev:string, fields:object) => void}} d
+ *   trace: trace.v1 events (turns, first audio, tools, confirmations, what was said by length); observe only.
  *   runs: the RunManager surface used: run, ui, uiConn, start, steer, stop, pause, resume, answer, latestShot.
  *   sensitiveScreen: whether a sensitive window is open now (the engine, from the window list and
  *   the browser's tabs: WIRING.md 4); only `false` lets ask_brain describe the screen. Missing,
@@ -323,6 +324,7 @@ export function createLive({
   aec = () => aecAvailable(), describe = describeShot, transcribe = transcribeWav, capture = null, sensitiveScreen = null,
   confirmSpeak = null, budget, estimates, estimateUsdPerMin = null, timers = { setTimeout, clearTimeout }, clock = { now: Date.now },
   env = process.env, exists = existsSync, validate = validateRequest, latencyMs = OUTPUT_LATENCY_MS, log, onChange = () => {},
+  trace = null,
 }) {
   // no default: a forgotten budget must not mean unlimited spend (review #10)
   if (!budget || typeof budget.spent !== 'function' || typeof budget.charge !== 'function') {
@@ -489,6 +491,12 @@ export function createLive({
       log?.info?.(msg, fields);
     } catch { /* logging is best effort */ }
   };
+  /** trace.v1 (lib/trace.mjs, via engine.mjs): observe only; never page text or the voice's words. */
+  const note = (ev, fields) => {
+    try {
+      trace?.(ev, { head: 'live', ...fields });
+    } catch { /* tracing is best effort */ }
+  };
   const later = (name, ms, fn) => {
     clear(name);
     const h = timers.setTimeout(() => {
@@ -643,6 +651,7 @@ export function createLive({
   function silence() {
     cutN += 1;
     const played = spk ? spk.playedMs() : 0;
+    note('barge_in', { turn: cur?.n });
     spk?.flush();
     playEnd = -Infinity;
     cutResponse();
@@ -725,6 +734,8 @@ export function createLive({
       }
     })().then((w) => {
       turn.stt = typeof w === 'string' && w ? w : null;
+      // the person's own words from Hands' speech-to-text (kept on the laptop profile only)
+      if (turn.stt) note('turn.text', { turn: turn.n, text: turn.stt });
       return turn.stt;
     });
   }
@@ -793,6 +804,7 @@ export function createLive({
     if (!confirm || answersConfirm(chain)) return;
     if (audio && asking) return;
     info('live confirm dropped', { why: audio ? 'voice_audio' : 'voice_reply' });
+    note('live_confirm.withdrawn', { why: audio ? 'voice_audio' : 'voice_reply', kind: confirm.kind });
     dropConfirm();
   }
   /** Hands speaks the prompt of `c`; once played, the next committed turn may answer it. */
@@ -881,6 +893,7 @@ export function createLive({
       if (confirm !== c) return NO_YES;
       // a strict yes (review 4 #3); anything unclear leaves the confirmation pending until it expires
       const yes = spokenYes(heard);
+      note('live_confirm.answered', { kind: c.kind, yes, ms_open: now() - (c.expiresAt - CONFIRM_MS) });
       if (yes === null) return NO_YES;
       dropConfirm();
       if (yes === false) return DECLINED;
@@ -902,6 +915,7 @@ export function createLive({
     confirm = next;
     const what = p.kind === 'start' ? 'start a new task' : 'tell Hands';
     ask(next, `Just to check: should I ${what}: "${p.summary}"? Please say yes or no.`);
+    note('live_confirm.shown', { kind: p.kind, tool: name });
     changed();
     return HANDS_ASKS;
   }
@@ -1112,6 +1126,10 @@ export function createLive({
       if (hasPageText(out.status)) markChain(chain);
     }
     info('live tool', { tool: name, ok: out.ok === true });
+    note('live.tool', { tool: /^[a-z_]{1,32}$/.test(name) ? name : 'other', ok: out?.ok === true, turn: turn?.n,
+      ...(typeof out?.error === 'string' ? { error: /^[a-z_]{1,40}(?=$|:)/.exec(out.error)?.[0] ?? 'other' } : {}),
+      ...(out?.hands_asks === true ? { hands_asks: true } : {}), ...(out?.needs_tap === true ? { needs_tap: true } : {}),
+      ...(late ? { late: true } : {}) });
     send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: JSON.stringify(out) } });
     // one spoken follow-up once every tool of the response has its output
     // ...except after Hands asked for a confirmation itself: the voice waits for the user (review 4 #2)
@@ -1139,6 +1157,8 @@ export function createLive({
     turnN += 1;
     cur = { n: turnN, itemId: typeof itemId === 'string' ? itemId : null, committedAt: now(), heardAt: speechStoppedAt ?? now(), range: turnRange(),
       sttP: null, stt: null, sttTried: false, nudged: false, tools: [] };
+    // the person finished a turn (its words, if any, follow as turn.text)
+    note('turn.final', { turn: cur.n, ms_commit: cur.committedAt - cur.heardAt, ...(confirm ? { live_confirm: true } : {}) });
     startStt(cur);
     speechStartMs = null;
     speechStopMs = null;
@@ -1175,6 +1195,8 @@ export function createLive({
     const wasCancelled = cancelled.has(id) || j.response?.status === 'cancelled' || respCut;
     dropAudio = false;
     respCut = false;
+    // what the voice said: its length only (its words may repeat page text)
+    if (text) note('said', { turn: cur?.n, chars: text.length, words: text.split(/\s+/).length, cancelled: wasCancelled === true, tools: tools.length });
     if (!wasCancelled && text) {
       // the voice's own words are not kept for the summary: they may repeat page text (review #2)
       if (cur && !cur.nudged && claimWithoutCall(text, [...tools, ...cur.tools], runActive() || startPending)) {
@@ -1332,6 +1354,11 @@ export function createLive({
           itemHasAudio = true;
           if (j.item_id) assistantItemId = j.item_id;
           itemStartMs = spk.playedMs() + spk.queuedMs();
+          // the first spoken reply after the person's turn: from the end of their speech
+          if (cur && cur.spokeAt === undefined) {
+            cur.spokeAt = now();
+            note('reply.first_audio', { turn: cur.n, ms: cur.spokeAt - cur.heardAt, ms_commit: cur.spokeAt - cur.committedAt });
+          }
         }
         if (spk.write(b)) playEnd = spk.endsAt();
         else if (spk.failed?.()) fallback('no_speaker'); // pw-cat is missing: push-to-talk (review #18)
@@ -1463,6 +1490,7 @@ export function createLive({
     pushFrom = null;
     commitOnSwap = false;
     info('live unavailable', { reason: why });
+    note('live.fallback', { reason: typeof why === 'string' ? why : 'other' });
     set('fallback', { error: 'live_unavailable', reason: why });
   }
   function end(why = 'end') {
@@ -1478,6 +1506,7 @@ export function createLive({
     cur = null;
     noteHold = null;
     dropConfirm(false);
+    note('live.end', { why: typeof why === 'string' ? why : 'other' });
     set('off', { error: null, reason: why === 'end' ? null : why });
   }
 
@@ -1571,6 +1600,7 @@ export function createLive({
     if (mode === 'rotate') reconnectUsed = false;
     else if (mode === 'reconnect') later('stable', RECONNECT_STABLE_MS, () => { reconnectUsed = false; });
     info('live open', { mode, open_ms: sock.opened_ms, aec: aecKnown });
+    note('live.open', { mode, open_ms: Number.isFinite(sock.opened_ms) ? sock.opened_ms : undefined });
     set('live');
     touchIdle();
   }

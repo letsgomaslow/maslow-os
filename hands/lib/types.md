@@ -211,6 +211,7 @@ The confirm `nonce` never appears in run events, only in the overlay's `ui.card`
 | `ui` | reserved, passed through |
 | `audience` | `{audience:'public'}` or `{audience:'staff', operator (≤60), provider}` — Hub only, after the terms check. `owner` is never asked for: the desktop profile (no kiosk flag) is in it whenever no staff session is on, and `public` ends a staff session back into it (2026-12-26) |
 | `listen` | `{action:'start'\|'stop'\|'cancel'}` — the overlay's ui connection only (else `NOT_OVERLAY`), and only while `speech.enabled` on the desktop profile without the Omarchy kiosk flag (else `NOT_ALLOWED`). Push-to-talk: `stop` replies `{state:'transcribing'}` at once; the transcript starts a run `by:'voice'` in the settings' mode, or steers the running one `by:'voice'`. A `start` claiming `by:'voice'` over the socket must come from the Voice daemon peer (HUB-PLAN-2026-12-24 Phase 4.3). |
+| `trace` | `{ev:'turn.final'\|'said', turn? (≤128), session? (≤128), heard_at? (ms), typed?, interrupted?, mode? (≤24), chars?, words?, text? (≤500), patch?, voice?}` — trace.v1 (Experiment A, `lib/trace.mjs`), sent by the Voice patch from level 7. Fire and forget: the reply is always `{}` and never waits for the write. `text` is the person's own words (Voice sends it only when `voice.json` says `profile:"desktop"`); the engine keeps it only from the Voice daemon peer and only on the desktop profile, else its length. An engine from before it answers `INVALID_REQUEST` (unknown op), which Voice ignores. Never part of the run event stream. |
 | `sign_in_env` | `{}` — Hub only (peer argv names `maslow-handsctl`/`maslow-hubctl`), staff audience with a subscription brain, or the owner audience whose `provider` is one (the owner's operator dir is made then). Result `{cwd, env, argv}`: `argv` is the vendor CLI's own sign-in (`claude auth login --claudeai`, `codex login --device-auth`) or null when the CLI is missing. Else `NOT_ALLOWED`. |
 
 Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message}, id?}`.
@@ -270,6 +271,23 @@ Replies: `{v:1, ok:true, result, id?}` / `{v:1, ok:false, error:{code, message},
 /** odoo-audit.jsonl (§4.4); written only by log.appendAudit. */
 /** @typedef {{ts:string, run:string, transport:'page'|'json2', model:string, method:string,
  *             fields:string[], domainFields:string[], count:number, ok:boolean}} AuditEntry */
+
+/** trace/<id>.jsonl (trace.v1, lib/trace.mjs): one file per run (r-xxxxxxxx) or engine day
+ *  (e-YYYYMMDD-PID), 0600 in a 0700 dir, removed after 30 days. Line 1 is the header, then events,
+ *  and a run's file ends with `end` (an engine day's gets its `end` on the next day's first event,
+ *  and is pruned by the day in its name even while the engine runs); `maslow-trace mark` appends `mark` lines. Only lib/trace.mjs
+ *  writes it (and markTrace); `text` (the person's words) only on the laptop profile. */
+/** @typedef {{v:'trace.v1', trace_id:string, kind:'run'|'engine', t:number, profile:'laptop'|'kiosk',
+ *             build:{engine:string, packaged:boolean, package?:string, commit?:string},
+ *             models:object, flags:object, experiment:string|null, mem:{rss:number|null, free:number|null},
+ *             source?:string, mode?:string, preset?:string|null, turn?:string, session?:string}} TraceHeader */
+/** @typedef {{t:number, ev:string, run_state?:'idle'|'busy'|'card'|'question'|'paused'|'waiting_touch',
+ *             head?:'voice'|'live'|'ptt'|'overlay'|'typed'|'cli'|'mcp'|'hub'|'engine_tts', text?:string,
+ *             chars?:number, words?:number} & Record<string, unknown>} TraceEvent
+ *  ev: intent.accepted, brain, setup.done, brain.turn, step, card.shown|answered|withdrawn|expired|closed|skipped,
+ *  question.*, steered, steer.delivered, stop.requested, forced, run.paused|resumed, waiting.touch(_end),
+ *  run.done|failed|stopped, utterance.handled, turn.final, turn.text, said, reply.first_audio, barge_in,
+ *  live.tool|open|end|fallback, live_confirm.shown|answered|withdrawn, engine.start|stop, end, mark */
 
 /** brain-terms.jsonl (§13), written by Hub, read by the brain router. */
 /** @typedef {{ts:string, operator:string, brain:string, termsVersion:string, termsUrlHash:string}} TermsAcceptance */

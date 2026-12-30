@@ -224,6 +224,13 @@ export async function runLoop({ goal, mode, deps }) {
   let modelTurns = 0;
   let lastOrigin = null;
   let answeredLast = false;
+  // trace.v1: how long each brain turn took (d.onTurn, observe only: a throw there changes nothing)
+  let turnStart = 0;
+  const noteTurn = (x) => {
+    try {
+      d.onTurn?.(x);
+    } catch { /* tracing is best effort */ }
+  };
 
   const finish = (r) => ({ steps, tokens, ...r, say: r.say ?? '' });
   /** wave 2: tell the recorder about a settled step; a recorder error never stops the run. */
@@ -598,13 +605,16 @@ export async function runLoop({ goal, mode, deps }) {
           const turnInfo = { turn: modelTurns, steered, lastActFailed: lastResult?.ok === false, answered: answeredLast, originChanged,
             ...(typeof erp === 'boolean' ? { erp } : {}) };
           modelTurns += 1;
+          turnStart = performance.now();
           // final judge F2: a brain that waits for its rate limit (free Groq) says so on the bar
           turn = await d.provider.next({ system, history, tools, signal: d.signal, turnInfo,
             ...(typeof d.providerWait === 'function' ? { onWait: d.providerWait } : {}) });
         } catch (e) {
+          noteTurn({ ms: Math.round(performance.now() - turnStart), steered, ok: false });
           checkStop();
           return finish({ ok: false, code: codeOf(e) ?? 'PROVIDER', reason: safeText(e?.error ?? 'error', 40), say: "I couldn't reach my brain." });
         }
+        noteTurn({ ms: Math.round(performance.now() - turnStart), steered, ok: true, tool: typeof turn?.call?.name === 'string' && /^[a-z_]{1,32}$/.test(turn.call.name) ? turn.call.name : null });
         tokens += (turn?.usage?.inputTokens ?? 0) + (turn?.usage?.outputTokens ?? 0);
         if (tokens > budgets.maxTokens) return finish({ ok: false, code: 'MAX_TOKENS', say: 'That took too much thinking.' });
         checkStop();

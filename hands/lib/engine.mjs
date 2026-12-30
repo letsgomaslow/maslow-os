@@ -16,7 +16,7 @@ import { load as loadSettingsFile, originAllowed, providerFor } from './settings
 import { info as logInfo, safeText, appendActivity as logAppendActivity, appendAudit as logAppendAudit } from './log.mjs';
 import { serve, HandsError } from './server/socket.mjs';
 import { createStatus } from './server/status.mjs';
-import { RunManager, LISTEN_CONN } from './server/runs.mjs';
+import { RunManager, LISTEN_CONN, LIVE_CONN } from './server/runs.mjs';
 import { isHubPeer, peerIs as defaultPeerIs } from './server/peers.mjs';
 import { createRouter } from './providers/router.mjs';
 import { createProvider as defaultCreateProvider } from './providers/index.mjs';
@@ -88,6 +88,8 @@ import { captureWindow } from './perceive/capture.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { createHostTools } from './desktop/commands.mjs';
 import { validateRequest, MAX_GOAL_CHARS, STEER_MAX_CHARS } from './protocol.mjs';
+// trace.v1 (Experiment A, maslowd r8 §7): observe only
+import { createTracer, buildInfo, runStateOf, NOOP_TRACER } from './trace.mjs';
 
 export const VERSION = '0.1.0';
 // Hub, Voice and CLI peer checks live in server/peers.mjs (R2#12); re-exported for callers.
@@ -894,6 +896,62 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
   const clock = deps.clock ?? Date;
   const log = deps.log ?? { info: logInfo };
   const loadSettings = deps.loadSettings ?? (() => loadSettingsFile({ env, dev }));
+  // trace.v1 (lib/trace.mjs): runs, utterances and spoken replies, timed, observe only. The profile is
+  // the engine's own (profileOf: the Omarchy kiosk flag, then settings); the person's words are kept
+  // on the desktop (laptop) profile only. `deps.trace` replaces the writer, `false` turns it off.
+  const tracer = deps.trace === false ? NOOP_TRACER : deps.trace ?? createTracer({
+    env, clock,
+    profile: () => profileOf(loadSettings().settings, env),
+    build: buildInfo({ version: VERSION }),
+    flags: () => ({ dev, live: liveHere() }),
+    current: () => {
+      const r = runs?.run;
+      return r && !r.finished ? { id: r.id, state: runStateOf(r) } : null;
+    },
+  });
+  const traceHead = (conn, req) => {
+    if (conn === LISTEN_CONN) return 'ptt';
+    if (conn === LIVE_CONN) return 'live';
+    if (conn && conn === runs?.uiConn) return 'overlay';
+    const by = req?.origin?.by ?? req?.by;
+    return typeof by === 'string' ? by : 'socket';
+  };
+  /**
+   * trace.v1: how a head's request was handled and what the run was doing when it came. `call` runs
+   * exactly as without it (a sync result or throw stays sync, a promise is returned as it is).
+   */
+  const traced = (op, conn, req, call) => {
+    let before = null;
+    let t0 = 0;
+    try {
+      const r = runs?.run;
+      before = r && !r.finished ? { id: r.id, state: runStateOf(r) } : null;
+      t0 = performance.now();
+    } catch { /* tracing is best effort */ }
+    const done = (ok, res, e) => {
+      try {
+        tracer.handled({
+          op, head: traceHead(conn, req), by: req?.origin?.by ?? req?.by, before, ok,
+          code: ok ? undefined : typeof e?.code === 'string' && /^[A-Z_]{1,40}$/.test(e.code) ? e.code : 'ERROR',
+          ms: Math.round(performance.now() - t0), run: res?.run,
+          heard_ms: Number.isFinite(req?.heard_at) ? clock.now() - req.heard_at : undefined,
+        });
+      } catch { /* tracing is best effort */ }
+    };
+    let out;
+    try {
+      out = call();
+    } catch (e) {
+      done(false, null, e);
+      throw e;
+    }
+    if (out && typeof out.then === 'function') {
+      out.then((r) => done(true, r), (e) => done(false, null, e));
+      return out;
+    }
+    done(true, out);
+    return out;
+  };
   // WAVE1 §1.2: the access mode (tmpfs, every boot starts at bootMode); Hub alone switches it.
   const access = deps.access ?? createAccessState({ env, settings: () => loadSettings().settings });
   const appendActivity = deps.appendActivity ?? ((e) => logAppendActivity(e, { env }));
@@ -1205,11 +1263,12 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
   const voiceDeliver = async (text) => {
     const run = runs.run;
     if (run && !run.finished) {
-      return runs.steer(LISTEN_CONN, { run: run.id, text: text.slice(0, STEER_MAX_CHARS).trim(), by: 'voice' });
+      const req = { run: run.id, text: text.slice(0, STEER_MAX_CHARS).trim(), by: 'voice' };
+      return traced('steer', LISTEN_CONN, req, () => runs.steer(LISTEN_CONN, req));
     }
     const v = validateRequest({ v: 1, op: 'start', goal: text.slice(0, MAX_GOAL_CHARS), mode: loadSettings().settings?.mode, origin: { by: 'voice' } });
     if (!v.ok) throw new HandsError('INVALID_REQUEST', 'not a goal');
-    return runs.start(LISTEN_CONN, v.req);
+    return traced('start', LISTEN_CONN, v.req, () => runs.start(LISTEN_CONN, v.req));
   };
   // Hands Live (lib/speech/live.mjs, WIRING.md 4): the realtime voice session. Created below; its
   // view is merged into status.speech next to push-to-talk's.
@@ -1234,7 +1293,9 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     return { ...sp, live: state, ...(v.error ? { error: v.error } : {}), ...(v.pending_confirm ? { pending_confirm: v.pending_confirm } : {}) };
   };
   const speech = deps.speech ?? createSpeech({
-    settings: () => loadSettings().settings, env, log, ...(deps.speechDeps ?? {}),
+    settings: () => loadSettings().settings, env, log,
+    trace: (ev, f) => tracer.ambient(ev, f),
+    ...(deps.speechDeps ?? {}),
     deliver: voiceDeliver,
     onChange: () => status.update({ speech: speechStatus() }),
   });
@@ -1266,8 +1327,10 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       get run() { return runs.run; },
       get ui() { return runs.ui; },
       get uiConn() { return runs.uiConn; },
-      start: (c, r) => runs.start(c, r), steer: (c, r) => runs.steer(c, r), stop: (c, r) => runs.stop(c, r),
-      pause: (c, r) => runs.pause(c, r), resume: (c, r) => runs.resume(c, r), answer: (c, r) => runs.answer(c, r),
+      // trace.v1: each call as it was, recorded as handled by the live head
+      start: (c, r) => traced('start', c, r, () => runs.start(c, r)), steer: (c, r) => traced('steer', c, r, () => runs.steer(c, r)),
+      stop: (c, r) => traced('stop', c, r, () => runs.stop(c, r)), pause: (c, r) => traced('pause', c, r, () => runs.pause(c, r)),
+      resume: (c, r) => traced('resume', c, r, () => runs.resume(c, r)), answer: (c, r) => traced('answer', c, r, () => runs.answer(c, r)),
       latestShot: () => runs.latestShot(),
     },
     readKey: openrouterKey, env, clock, ...(deps.timers ? { timers: deps.timers } : {}), log,
@@ -1302,6 +1365,7 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       liveView = v;
       status.update({ speech: speechStatus() });
     },
+    trace: (ev, f) => tracer.ambient(ev, f),
     ...(deps.liveDeps ?? {}),
   });
   /** Live turned off in settings clears a fallback and ends a paused session (voice-wire review #6). */
@@ -1358,6 +1422,7 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     runLoop: deps.runLoop,
     log,
     onEvent: speakEvent,
+    trace: tracer,
     // wave 3 §4.3: how long a run waits for a full-screen orb to dock before its first look
     orbSettleMs: deps.orbSettleMs ?? (() => orbSettleMs({ env, settings: loadSettings().settings, preset: presets?.current?.() ?? null })),
   });
@@ -1548,24 +1613,38 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
   async function handle(conn, req) {
     switch (req.op) {
       case 'start':
-        // wave 3 §6 (typed-goal): a typed goal is a person at the screen, so it is never refused as a
-        // voice start; only the overlay, Hub and the Hands CLI may say so.
-        if (req.origin?.by === 'typed' && conn !== runs.uiConn) await requireAnyPeer(conn, ['hub', 'cli'], 'typed goals come from the screen');
-        // HUB-PLAN Phase 4.3: a voice start comes from the engine's own push-to-talk (voiceDeliver, never
-        // this socket path) or from the patched Voice daemon (the kiosk orb). Hub, the CLI, MCP, the
-        // overlay and anything else that claims voice is refused.
-        if (req.origin?.by === 'voice') await requirePeer(conn, 'voice', 'voice starts come from push-to-talk or Voice');
-        // connections v1 (H6): only a start from Hub's own shell (or the overlay, which runs checks
-        // itself) may get the owner's Maslow Connect servers. Two walls: the socket peer is Hub's
-        // helper, and the helper said `owner` (hands.py start sends it only when hub_caller(): its
-        // parent is Hub's Quickshell, not an agent that ran maslow-hubctl itself)
-        return runs.start(conn, req, { fromHub: conn !== runs.uiConn && req.origin?.by === 'typed' && req.owner === true && await isPeer(conn, 'hub') });
+        return traced('start', conn, req, async () => {
+          // wave 3 §6 (typed-goal): a typed goal is a person at the screen, so it is never refused as a
+          // voice start; only the overlay, Hub and the Hands CLI may say so.
+          if (req.origin?.by === 'typed' && conn !== runs.uiConn) await requireAnyPeer(conn, ['hub', 'cli'], 'typed goals come from the screen');
+          // HUB-PLAN Phase 4.3: a voice start comes from the engine's own push-to-talk (voiceDeliver, never
+          // this socket path) or from the patched Voice daemon (the kiosk orb). Hub, the CLI, MCP, the
+          // overlay and anything else that claims voice is refused.
+          if (req.origin?.by === 'voice') await requirePeer(conn, 'voice', 'voice starts come from push-to-talk or Voice');
+          // connections v1 (H6): only a start from Hub's own shell (or the overlay, which runs checks
+          // itself) may get the owner's Maslow Connect servers. Two walls: the socket peer is Hub's
+          // helper, and the helper said `owner` (hands.py start sends it only when hub_caller(): its
+          // parent is Hub's Quickshell, not an agent that ran maslow-hubctl itself)
+          return runs.start(conn, req, { fromHub: conn !== runs.uiConn && req.origin?.by === 'typed' && req.owner === true && await isPeer(conn, 'hub') });
+        });
       // wave 3 §1.6: add an instruction to the running task (runs checks who)
-      case 'steer': return runs.steer(conn, req);
-      case 'answer': return runs.answer(conn, req);
-      case 'pause': return runs.pause(conn, req);
-      case 'resume': return runs.resume(conn, req);
-      case 'stop': return runs.stop(conn, req);
+      case 'steer': return traced('steer', conn, req, () => runs.steer(conn, req));
+      case 'answer': return traced('answer', conn, req, () => runs.answer(conn, req));
+      case 'pause': return traced('pause', conn, req, () => runs.pause(conn, req));
+      case 'resume': return traced('resume', conn, req, () => runs.resume(conn, req));
+      case 'stop': return traced('stop', conn, req, () => runs.stop(conn, req));
+      // trace.v1 (Experiment A): what Voice heard (turn.final) and said, fire and forget. The reply is
+      // always {} and never waits for the write; the person's words are kept only from the Voice
+      // daemon peer, on the desktop profile. An older engine answers INVALID_REQUEST, which Voice ignores.
+      case 'trace': {
+        let fromVoice = false;
+        if (req.text !== undefined) {
+          fromVoice = await Promise.resolve().then(() => (deps.peerOf ?? ((c) => c.peer()))(conn))
+            .then((p) => peerIsFor(p, 'voice'), () => false).catch(() => false);
+        }
+        voiceTrace(req, fromVoice);
+        return {};
+      }
       case 'subscribe': return runs.subscribe(conn, req);
       case 'kill': return runs.kill(conn, req);
       // Polls read; only changes write status.json.
@@ -1659,6 +1738,18 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
     }
   }
 
+  /** trace.v1: one `trace` request from Voice into the trace of whatever is going on (never throws). */
+  function voiceTrace(req, fromVoice) {
+    try {
+      const { op: _op, id: _id, ev, text, heard_at: heardAt, ...rest } = req;
+      tracer.ambient(ev, {
+        head: 'voice', ...rest,
+        ...(Number.isFinite(heardAt) ? { heard_ms: clock.now() - heardAt } : {}),
+        ...(typeof text === 'string' ? (fromVoice ? { text } : { chars: rest.chars ?? Array.from(text).length, unverified: true }) : {}),
+      });
+    } catch { /* tracing is best effort */ }
+  }
+
   /** The presenter toggle (WAVE2 §1.2): Hands reads it and never runs kiosk-presenter. */
   function presenterOn() {
     try {
@@ -1716,6 +1807,9 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       await refreshBrowser({ force: true }).catch(() => {});
       server = await serve({ path: socketPath(env), handle, log });
       log.info('engine listening');
+      try {
+        tracer.engineStart();
+      } catch { /* tracing is best effort */ }
     },
     async stop() {
       if (kbTimer) clearTimeout(kbTimer);
@@ -1728,6 +1822,13 @@ export function createEngine({ env = process.env, deps = {} } = {}) {
       await server?.close();
       server = null;
       status.close();
+      // trace.v1: the last lines reach the disk, waiting at most a moment
+      try {
+        tracer.engineStop();
+        await Promise.race([Promise.resolve(tracer.flush()).catch(() => {}), new Promise((r) => setTimeout(r, 500).unref?.())]);
+      } catch { /* tracing is best effort */ }
     },
+    /** trace.v1 writer (tests). */
+    tracer,
   };
 }

@@ -1,0 +1,127 @@
+#!/usr/bin/env node
+// maslow-trace (trace.v1, Experiment A, maslowd r8 §7): read the traces the engine writes under
+// ~/.local/state/maslow-hands/trace/ (lib/trace.mjs), and mark a moment as good or bad.
+//   "$NODE" bin/maslow-trace list [--failed] [--corrected] [--busy] [--since 7d] [--all] [--limit N] [--json]
+//       --failed     failed or blocked, stopped by the time cap or idle, or marked bad (or 1-2)
+//       --corrected  the person changed the task while it ran (an instruction, a card withdrawn)
+//       --busy       the person spoke while the run was busy, waiting on a card or question, or paused
+//       --all        engine-day traces (what happened with no run) too
+//   "$NODE" bin/maslow-trace show [ID|latest] [--json]
+//   "$NODE" bin/maslow-trace mark [ID|latest] [--rating good|bad|1-5] [--note TEXT] [--json]
+// Traces stay on this machine and are removed after 30 days. With --json every answer is JSON
+// (list and show: one line per row); a failure is {ok:false, error:{message}}.
+// Exit codes: 0 ok, 1 error, 2 usage.
+
+import { traceDir } from '../lib/paths.mjs';
+import { listTraces, showTrace, markTrace, resolveTraceId, parseSince, TRACE_V } from '../lib/trace.mjs';
+
+const USAGE = `usage: maslow-trace list [--failed] [--corrected] [--busy] [--since 7d] [--all] [--limit N] [--json]
+       maslow-trace show [ID|latest] [--json]
+       maslow-trace mark [ID|latest] [--rating good|bad|1-5] [--note TEXT] [--json]`;
+
+function parse(argv) {
+  const o = { cmd: argv[0], words: [], json: false, failed: false, corrected: false, busy: false, all: false, since: null, limit: 50 };
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    const val = () => {
+      if (i + 1 >= argv.length) throw new Error(`${a} needs a value`);
+      return argv[++i];
+    };
+    if (a === '--json') o.json = true;
+    else if (a === '--failed') o.failed = true;
+    else if (a === '--corrected') o.corrected = true;
+    else if (a === '--busy') o.busy = true;
+    else if (a === '--all') o.all = true;
+    else if (a === '--since') {
+      o.since = parseSince(val());
+      if (o.since === null) throw new Error('--since takes a span such as 30m, 24h or 7d');
+    } else if (a === '--limit') {
+      o.limit = Number(val());
+      if (!Number.isSafeInteger(o.limit) || o.limit < 1) throw new Error('--limit takes a whole number');
+    } else if (a === '--rating') o.rating = val();
+    else if (a === '--note') o.note = val();
+    else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
+    else o.words.push(a);
+  }
+  if (!['list', 'show', 'mark'].includes(o.cmd)) throw new Error(o.cmd ? `unknown command ${o.cmd}` : 'a command is needed');
+  if (o.cmd === 'list' && o.words.length) throw new Error('list takes no words');
+  if (o.cmd !== 'list' && o.words.length > 1) throw new Error(`${o.cmd} takes at most one id`);
+  if (o.cmd === 'mark' && o.rating === undefined && o.note === undefined) throw new Error('mark needs --rating or --note');
+  return o;
+}
+
+const stamp = (t) => (Number.isFinite(t) ? new Date(t).toISOString().replace('T', ' ').slice(0, 19) : '?');
+const secs = (ms) => (Number.isFinite(ms) ? `${(ms / 1000).toFixed(1)}s` : '-');
+const mb = (b) => (Number.isFinite(b) ? `${Math.round(b / 1048576)}MB` : '?');
+
+function listLine(s) {
+  const what = s.kind === 'run' ? `${s.source ?? '?'}/${s.mode ?? '?'}` : 'engine';
+  const outcome = s.kind === 'run' ? `${s.outcome}${s.code ? ` ${s.code}` : ''}${s.by ? ` by ${s.by}` : ''}` : `${s.events} events`;
+  const extra = [
+    s.turns_over ? `spoke-over ${s.turns_over}` : '', s.steers ? `steers ${s.steers}` : '',
+    s.cards_withdrawn ? `withdrawn ${s.cards_withdrawn}` : '', s.cards_reoffered ? `re-offered ${s.cards_reoffered}` : '',
+    s.rating ? `rated ${s.rating}` : '', s.experiment ? `exp ${s.experiment}` : '',
+  ].filter(Boolean).join(', ');
+  return [stamp(s.t), s.id, s.profile, what, outcome, `total ${secs(s.ms_total)}`, `first step ${secs(s.ms_first_step)}`,
+    `steps ${s.steps ?? '-'}`, extra].filter(Boolean).join('\t');
+}
+
+function showLines(records) {
+  const head = records[0];
+  const lines = [];
+  let t0 = null;
+  if (head?.v === TRACE_V) {
+    t0 = head.t;
+    const { v, trace_id: id, kind, t, profile, build, models, flags, experiment, mem, ...ctx } = head;
+    lines.push(`${id} (${v}, ${kind}) ${stamp(t)} profile ${profile}${experiment ? ` experiment ${experiment}` : ''}`);
+    lines.push(`  build ${JSON.stringify(build ?? {})} models ${JSON.stringify(models ?? {})} flags ${JSON.stringify(flags ?? {})}`);
+    lines.push(`  memory rss ${mb(mem?.rss)} free ${mb(mem?.free)}${Object.keys(ctx).length ? `  ${JSON.stringify(ctx)}` : ''}`);
+  }
+  for (const r of records.slice(head?.v === TRACE_V ? 1 : 0)) {
+    const { t, ev, ...rest } = r;
+    const rel = t0 !== null && Number.isFinite(t) ? `${t >= t0 ? '+' : ''}${((t - t0) / 1000).toFixed(3)}s` : stamp(t);
+    lines.push(`${rel.padStart(10)}  ${ev}${Object.keys(rest).length ? `  ${JSON.stringify(rest)}` : ''}`);
+  }
+  return lines;
+}
+
+function main(argv) {
+  let o;
+  try {
+    o = parse(argv);
+  } catch (e) {
+    process.stderr.write(`maslow-trace: ${e.message}\n${USAGE}\n`);
+    return 2;
+  }
+  const dir = traceDir();
+  const fail = (message) => {
+    if (o.json) process.stdout.write(`${JSON.stringify({ ok: false, error: { message } })}\n`);
+    else process.stderr.write(`maslow-trace: ${message}\n`);
+    return 1;
+  };
+  try {
+    if (o.cmd === 'list') {
+      const rows = listTraces(dir, { since: o.since, failed: o.failed, corrected: o.corrected, busy: o.busy, all: o.all, limit: o.limit });
+      if (o.json) for (const r of rows) process.stdout.write(`${JSON.stringify(r)}\n`);
+      else process.stdout.write(`${rows.map(listLine).join('\n') || '(no traces)'}\n`);
+      return 0;
+    }
+    const id = resolveTraceId(dir, o.words[0] ?? 'latest');
+    if (!id) return fail(o.words[0] && o.words[0] !== 'latest' ? `not a trace id: ${o.words[0]}` : 'no traces yet');
+    if (o.cmd === 'show') {
+      const records = showTrace(dir, id);
+      if (!records) return fail(`no trace ${id}`);
+      if (o.json) for (const r of records) process.stdout.write(`${JSON.stringify(r)}\n`);
+      else process.stdout.write(`${showLines(records).join('\n')}\n`);
+      return 0;
+    }
+    const m = markTrace(dir, id, { rating: o.rating, note: o.note });
+    if (o.json) process.stdout.write(`${JSON.stringify({ ok: true, id, mark: m })}\n`);
+    else process.stdout.write(`marked ${id}${m.rating ? ` ${m.rating}` : ''}${m.note ? ` (${m.note})` : ''}\n`);
+    return 0;
+  } catch (e) {
+    return fail(e?.message ?? 'failed');
+  }
+}
+
+process.exitCode = main(process.argv.slice(2));

@@ -34,6 +34,7 @@ import { appendStep as defaultAppendStep } from '../log.mjs';
 import { runLoop as defaultRunLoop } from '../agent/loop.mjs';
 import { match as defaultInstant } from '../instant/match.mjs';
 import { safeText, appendActivity as defaultAppendActivity } from '../log.mjs';
+import { runStateOf } from '../trace.mjs';
 import { HandsError } from './socket.mjs';
 import { isStartPage } from '../cdp/follow.mjs';
 // wave 2 (design/WAVE2.md): presets, business rules, saved steps
@@ -261,6 +262,7 @@ const words = (s) => String(s ?? '').trim().split(/\s+/).filter(Boolean).length;
  * @property {string} [appHints]
  * @property {{info:Function}} [log]
  * @property {(msg:object) => void} [onEvent]  every run event after it is sent (the engine speaks some)
+ * @property {object} [trace]  lib/trace.mjs createTracer (trace.v1, observe only); none: nothing is traced
  */
 
 export class RunManager {
@@ -352,6 +354,9 @@ export class RunManager {
     };
     run.audience = this.#audience(run);
     this.run = run;
+    // trace.v1: the run's trace opens before its first event (the goal itself is never traced)
+    this.#trace((t) => t.begin(run.id, 'run', { profile: run.profile, source: run.source, mode, preset: preset?.id ?? null,
+      turn: req.origin.turn, session: req.origin.session, surface: req.origin.surface }));
     this.running = this.#execute(run, req.goal);
     return { run: run.id, mode };
   }
@@ -840,6 +845,7 @@ export class RunManager {
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
       // wave 3 §3.5: a split brain stays off unless the run is known not to start on the ERP
       provider = await this.d.router.providerForRun({ slot: run.audience, erpTarget: this.#startsOnErp(run) });
+      this.#trace((t) => t.event(run.id, 'brain', { name: provider?.name, model: provider?.model }));
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
       // review 2026-12-27: the row of the brain that started this run, kept for the whole run, so
       // switching settings.provider mid-run never changes the tier the running brain is judged by
@@ -853,6 +859,7 @@ export class RunManager {
       const settle = Number(this.d.orbSettleMs?.() ?? 0);
       if (settle > 0) await this.#sleep(run, Math.min(settle, 2000));
       if (run.ac.signal.aborted) throw new HandsError('INTERNAL', 'ended');
+      this.#trace((t) => t.event(run.id, 'setup.done', { route: run.browser?.route }));
       result = await this.runLoop({ goal, mode: run.mode, deps: this.#loopDeps(run, brain) });
     } catch (e) {
       const code = codeOf(e) ?? 'INTERNAL';
@@ -1467,8 +1474,10 @@ export class RunManager {
         else showTarget(action, snapshot, 'waiting', r);
         run.awaitingTouch = true;
         this.#statusUpdate();
+        this.#trace((t) => t.event(run.id, 'waiting.touch', { covered: !!covered }));
         try {
           const touched = await this.#waitTouch(run, GUIDE_WAIT_S * 1000);
+          this.#trace((t) => t.event(run.id, 'waiting.touch_end', { touched: touched === true }));
           if (covered) {
             return touched
               ? { ok: false, error: 'it was under the Hands bar; the visitor scrolled, look again' }
@@ -1626,8 +1635,11 @@ export class RunManager {
       steers: () => {
         const items = run.steer.drain();
         if (items.length && this.run === run) this.#setUi({ steer: { pending: run.steer.pending() } });
+        if (items.length) this.#trace((t) => t.steersDelivered(run.id, items.length));
         return items;
       },
+      // trace.v1: one brain turn's time, and whether it read an added instruction (observe only)
+      onTurn: (x) => this.#trace((t) => t.event(run.id, 'brain.turn', x)),
       steerPending: () => run.steer.pending() > 0,
       notes: () => (typeof b.notes === 'function' ? b.notes() : []),
       allowedSites: () => settingsNow().allowedSites ?? [],
@@ -1739,6 +1751,8 @@ export class RunManager {
     run.end = run.end ?? { kind: 'done' };
     run.finished = true;
     this.#event(run, ev);
+    this.#trace((t) => t.end(run.id, { outcome, ...(ev.code ? { code: ev.code } : {}), ...(ev.by ? { by: ev.by } : {}),
+      end: run.end?.kind, n_steps: run.step, source: run.source, mode: run.mode }));
     try {
       (this.d.appendActivity ?? ((e) => defaultAppendActivity(e, { env: this.d.env })))({
         run: run.id, source: run.source, mode: run.mode, category: run.category,
@@ -1779,6 +1793,7 @@ export class RunManager {
   /** End the run as stopped by `by` (first end wins). `erpReset`: the visitor-idle reset (§8.7). */
   #stop(run, by, { erpReset = false } = {}) {
     if (run.finished) return;
+    this.#trace((t) => t.event(run.id, 'stop.requested', { by, first: !run.end, run_state: runStateOf(run) }));
     if (!run.end) run.end = { kind: 'stop', by, erpReset };
     this.#clearPrompts(run);
     run.ac.abort();
@@ -1789,6 +1804,7 @@ export class RunManager {
     if (run.finished) return;
     const known = ERROR_CODES.includes(code);
     if (!known && !run.end) this.d.log?.info?.('forced end: unknown code', { run: run.id, code: typeof code === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(code) ? code : typeof code });
+    this.#trace((t) => t.event(run.id, 'forced', { code: known ? code : 'INTERNAL', reason: typeof reason === 'string' ? reason : undefined, first: !run.end }));
     if (!run.end) run.end = { kind: 'forced', code: known ? code : 'INTERNAL', reason };
     this.#clearPrompts(run);
     run.ac.abort();
@@ -1883,6 +1899,7 @@ export class RunManager {
     timer?.unref?.();
     run.pause = { by, timer, waiters: [] };
     run.state = 'paused';
+    this.#trace((t) => t.event(run.id, 'run.paused', { by }));
     this.#event(run, { type: 'state', state: 'paused' });
     this.#setUi({ phase: 'paused', card: { kind: 'paused', by, expires_at: expires } });
     this.#statusUpdate();
@@ -1894,6 +1911,7 @@ export class RunManager {
     this.t.clearTimeout(p.timer);
     run.pause = null;
     run.state = 'working';
+    this.#trace((t) => t.event(run.id, 'run.resumed', { by: p.by }));
     this.#event(run, { type: 'state', state: 'working' });
     this.#setUi({ phase: 'working', card: null });
     this.#statusUpdate();
@@ -1916,6 +1934,7 @@ export class RunManager {
     // connections v1: never for a card that must be seen (an MCP call on the desktop, after an account read)
     if (a?.noOpenSkip !== true && openNoAsk(run, this.d.loadSettings().settings)) {
       run.lastAnswerBy = 'open';
+      this.#trace((t) => t.event(run.id, 'card.skipped', { category: a.category, why: 'open' }));
       return Promise.resolve(true);
     }
     run.nConfirm += 1;
@@ -1950,6 +1969,8 @@ export class RunManager {
     if (!c) return;
     run.confirm = null;
     run.lastAnswerBy = by;
+    // the run ended under the card: no `answered` event, so the trace says so itself
+    if (!by) this.#trace((t) => t.event(run.id, 'card.closed', { id: c.id }));
     this.t.clearTimeout(c.timer);
     if (by === 'touch' || by === 'voice') run.browser?.activity?.({ presence: by === 'touch' });
     if (by) {
@@ -2004,6 +2025,7 @@ export class RunManager {
     const q = run.question;
     if (!q) return;
     run.question = null;
+    if (!by) this.#trace((t) => t.event(run.id, 'question.closed', { id: q.id }));
     this.t.clearTimeout(q.timer);
     if (by === 'touch' || by === 'voice') run.browser?.activity?.({ presence: by === 'touch' });
     if (by) {
@@ -2043,6 +2065,16 @@ export class RunManager {
         this.d.onEvent(msg);
       } catch { /* speaking is best effort */ }
     }
+    this.#trace((t) => t.runEvent(run.id, msg));
+  }
+
+  /** trace.v1 (lib/trace.mjs): observe only; a tracer that throws changes nothing here. */
+  #trace(fn) {
+    const t = this.d.trace;
+    if (!t) return;
+    try {
+      fn(t);
+    } catch { /* tracing is best effort */ }
   }
 
   #sendPress(run, p) {

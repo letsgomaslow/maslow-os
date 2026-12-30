@@ -83,6 +83,11 @@ export const stepsPath = (env = process.env) => join(stateDir(env), 'steps.jsonl
 export const auditPath = (env = process.env) => join(stateDir(env), 'odoo-audit.jsonl');
 /** Subscription-brain terms acceptances, written by Hub (§13, decisions.md rule 2). */
 export const brainTermsPath = (env = process.env) => join(stateDir(env), 'brain-terms.jsonl');
+/**
+ * trace.v1 (Experiment A, maslowd r8 §7): one JSON-lines file per run or engine day, dir 0700,
+ * files 0600, kept 30 days (lib/trace.mjs). A store of its own, never the activity log.
+ */
+export const traceDir = (env = process.env) => join(stateDir(env), 'trace');
 /** Untracked flag that makes the committed unit start (§0). */
 export const enabledFlag = (env = process.env) => join(stateDir(env), 'enabled');
 
@@ -133,6 +138,8 @@ export function handsRoot() {
 export const PACKAGED_ROOT = '/usr/lib/maslow-hands';
 /** Where the maslow-hands package installs its config defaults (HUB-PLAN §3.6). */
 export const PACKAGED_DEFAULTS = '/usr/share/maslow-hands/defaults';
+/** Which source a package build consumed (`version` pkgver-pkgrel, `sourceCommit`), written by the PKGBUILD. */
+export const PACKAGED_SOURCE = '/usr/share/maslow-hands/source.json';
 
 /**
  * True when this engine runs from the package (`/usr/lib/maslow-hands`), not from a

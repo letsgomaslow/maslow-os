@@ -261,7 +261,15 @@ export const OPS = freeze([
   'preferences',
   // Hands Live (lib/speech/live.mjs, WIRING.md 1): `live {action}` the realtime voice session, overlay only
   'live',
+  // trace.v1 (Experiment A, lib/trace.mjs): `trace {ev, ...}` what Voice heard and said, fire and forget;
+  // the reply is always {} (an engine from before it answers INVALID_REQUEST, which Voice ignores)
+  'trace',
 ]);
+
+/** `trace.ev` values a head may send (Voice patch level 7). */
+export const TRACE_HEAD_EVENTS = freeze(['turn.final', 'said']);
+/** `trace.text` at most this many characters (the person's words; kept on the desktop profile only). */
+export const TRACE_TEXT_CHARS = 500;
 
 /** `listen.action` values: start recording, stop and use it, or throw it away. */
 export const LISTEN_ACTIONS = freeze(['start', 'stop', 'cancel']);
@@ -668,6 +676,33 @@ const BODY = {
   },
   listen: (o) => ({ action: oneOf(o, 'action', LISTEN_ACTIONS, { required: true }) }),
   live: (o) => ({ action: oneOf(o, 'action', LIVE_ACTIONS, { required: true }) }),
+  // trace.v1: counts, ids and flags; `text` only from the Voice daemon on a desktop (engine.mjs)
+  trace(o) {
+    const count = (k) => {
+      if (o[k] === undefined) return undefined;
+      if (!Number.isSafeInteger(o[k]) || o[k] < 0 || o[k] > 1_000_000) fail(`${k} must be a small integer`);
+      return o[k];
+    };
+    let heardAt;
+    if (o.heard_at !== undefined) {
+      if (!Number.isFinite(o.heard_at) || o.heard_at < 0) fail('heard_at must be epoch ms');
+      heardAt = o.heard_at;
+    }
+    return clean({
+      ev: oneOf(o, 'ev', TRACE_HEAD_EVENTS, { required: true }),
+      turn: str(o, 'turn', 128),
+      session: str(o, 'session', 128),
+      heard_at: heardAt,
+      typed: bool(o, 'typed'),
+      interrupted: bool(o, 'interrupted'),
+      mode: str(o, 'mode', 24, { re: /^[a-z0-9_]{1,24}$/ }),
+      chars: count('chars'),
+      words: count('words'),
+      text: str(o, 'text', TRACE_TEXT_CHARS),
+      patch: count('patch'),
+      voice: str(o, 'voice', 24, { re: /^[0-9A-Za-z._+-]{1,24}$/ }),
+    });
+  },
   preferences(o) {
     const action = oneOf(o, 'action', PREFERENCE_ACTIONS, { required: true });
     const rule = (r) => clean({
