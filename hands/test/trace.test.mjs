@@ -654,7 +654,8 @@ test('talk-over: the run\'s own turn is not over; spoken answers count apart fro
   const d = tmp(t);
   const clock = clockAt();
   let state = 'busy';
-  const tr = createTracer({ dir: d, clock, current: () => ({ id: RUN, state }), pid: 1 });
+  let cur = RUN;
+  const tr = createTracer({ dir: d, clock, current: () => ({ id: cur, state }), pid: 1 });
   tr.begin(RUN, 'run', { turn: 'vt-A' });
   clock.add(400);
   tr.ambient('turn.final', { head: 'voice', chars: 9, turn: 'vt-A' }); // the start's own words, late
@@ -691,6 +692,7 @@ test('talk-over: the run\'s own turn is not over; spoken answers count apart fro
   // a run whose only non-idle words were its own start and an answer is not --busy
   const r2 = 'r-0000abce';
   state = 'busy';
+  cur = r2;
   tr.begin(r2, 'run', { turn: 'vt-E' });
   tr.ambient('turn.final', { head: 'voice', turn: 'vt-E', chars: 4 });
   state = 'question';
@@ -700,6 +702,18 @@ test('talk-over: the run\'s own turn is not over; spoken answers count apart fro
   await tr.flush();
   const rows = listTraces(d, { busy: true, now: clock.t });
   assert.deepEqual(rows.map((x) => x.id), [RUN]);
+  // a refused voice answer (ANSWER_STALE, NO_PENDING_PROMPT) is talk-over, not an answer
+  const r3 = 'r-0000abcf';
+  state = 'card';
+  cur = r3;
+  tr.begin(r3, 'run', { turn: 'vt-F' });
+  tr.ambient('turn.final', { head: 'voice', chars: 5, turn: 'vt-G' });
+  tr.handled({ op: 'answer', head: 'voice', by: 'voice', before: { id: r3, state: 'card' }, ok: false, code: 'ANSWER_STALE', ms: 1, turn: 'vt-G' });
+  tr.end(r3, { outcome: 'done' });
+  await tr.flush();
+  const end3 = lines(join(d, `${r3}.jsonl`)).find((x) => x.ev === 'end');
+  assert.deepEqual(end3.turns_over, { card: 1 });
+  assert.equal(end3.turns_answered, 0);
 });
 
 test('experiment id: the first engine-day header after start carries it (no race)', async (t) => {

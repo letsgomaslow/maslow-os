@@ -426,7 +426,7 @@ export function createTracer({
         st.finals.push({ t, state: rec.run_state, turn: typeof rec.turn === 'string' ? rec.turn : null });
       }
     }
-    if (ev === 'utterance.handled' && rec.op === 'answer' && rec.by === 'voice') {
+    if (ev === 'utterance.handled' && rec.op === 'answer' && rec.by === 'voice' && rec.ok === true) {
       st.answers.push({ t, turn: typeof rec.turn === 'string' ? rec.turn : null });
     }
   }
