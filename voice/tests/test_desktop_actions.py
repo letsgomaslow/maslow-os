@@ -48,6 +48,38 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["url"], "https://github.com")
         self.assertIn(("setsid", "-f", "omarchy-launch-browser", "https://github.com"), calls)
 
+    async def test_browser_behind_omarchy_link_shim_is_observed(self):
+        # Under Hyprland xdg-settings names Omarchy's link shim, whose windows
+        # never exist; the real browser is what omarchy-launch-browser starts.
+        clients = []
+        calls = []
+        async def run(*args):
+            calls.append(args)
+            if args[:3] == ("hyprctl", "-j", "clients"):
+                return json.dumps(clients)
+            if args == ("omarchy-cmd-default-browser",):
+                return "google-chrome.desktop\n"
+            if args[:2] == ("xdg-settings", "get"):
+                return "omarchy-browser.desktop\n"
+            if args[0] == "setsid":
+                clients.append({"address": "0x9", "class": "google-chrome", "initialClass": "google-chrome", "mapped": True})
+            return "ok"
+        desktop = DesktopActions(run, timeout=0.5)
+        self.assertEqual((await desktop.open("browser"))["status"], "opened")
+        self.assertEqual((await desktop.open("browser"))["status"], "focused")
+        receipt = await desktop.open("browser", "https://www.expedia.com")
+        self.assertEqual((receipt["status"], receipt["url"]), ("opened", "https://www.expedia.com"))
+        self.assertEqual(sum(c[0] == "setsid" for c in calls), 2)
+
+    async def test_browser_falls_back_to_xdg_settings_without_omarchy_helper(self):
+        async def run(*args):
+            if args == ("omarchy-cmd-default-browser",):
+                raise VoiceError("APPLICATION_UNAVAILABLE", "missing")
+            if args[:2] == ("xdg-settings", "get"):
+                return "chromium.desktop\n"
+            return "[]"
+        self.assertIn("chromium", await DesktopActions(run).browser_classes())
+
     async def test_unsafe_or_misplaced_website_launches_nothing(self):
         runner = AsyncMock()
         desktop = DesktopActions(runner)
