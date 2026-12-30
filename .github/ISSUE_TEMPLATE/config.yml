@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Suggestion
-    url: https://github.com/basecamp/omarchy/discussions/categories/suggestions
-    about: Suggest a new feature, change to existing feature, or other ideas in Discussions.
-  - name: Support
-    url: https://omarchy.org/discord
-    about: Need help? Join our Discord community for support with any issues. GitHub issues should be used for verified bugs only.
+  - name: Read the manual
+    url: https://github.com/letsgomaslow/maslow-os/tree/main/manual
+    about: Many questions about Maslow OS are answered here.
+  - name: Report a security problem
+    url: https://github.com/letsgomaslow/maslow-os/security/policy
+    about: Please do not report security problems in public.
