@@ -53,7 +53,15 @@ class DesktopActions:
             raise VoiceError("DESKTOP_UNAVAILABLE", "The desktop window list is unavailable.") from None
 
     async def browser_classes(self):
-        desktop_id = (await self.run("xdg-settings", "get", "default-web-browser")).strip()
+        # Ask Omarchy first, as omarchy-launch-browser does. Under Hyprland
+        # xdg-settings names omarchy-browser.desktop, a link shim that only
+        # routes back to the real browser and never owns a window.
+        try:
+            desktop_id = (await self.run("omarchy-cmd-default-browser")).strip()
+        except VoiceError:
+            desktop_id = ""
+        if desktop_id == "omarchy-browser.desktop" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.desktop", desktop_id):
+            desktop_id = (await self.run("xdg-settings", "get", "default-web-browser")).strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.desktop", desktop_id):
             raise VoiceError("APPLICATION_UNAVAILABLE", "Choose a default browser before opening it with Voice.")
         names = {desktop_id.removesuffix(".desktop").casefold()}
